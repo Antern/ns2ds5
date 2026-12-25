@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+# Entry point. Resolves the repo next to this file, so a symlink in ~/.local/bin
+# works without installing anything.
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from ns2ds5.cli import main  # noqa: E402
+
+sys.exit(main())

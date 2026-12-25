@@ -1,0 +1,21 @@
+# ns2ds5 relay as a systemd *user* unit. Not enabled at login: udev pulls it in
+# when a supported pad is plugged in (SYSTEMD_USER_WANTS in 70-ns2ds5.rules),
+# and it exits by itself when the pad is unplugged.
+# install.sh writes a copy of this with the real folder in ExecStart.
+[Unit]
+Description=ns2ds5: gamepad as a virtual DualSense
+Documentation=file://%h/prj/ns2ds5/README.md
+# Starts and dies with a pad, so don't let a flaky cable trip the start limit.
+StartLimitIntervalSec=60
+StartLimitBurst=10
+
+[Service]
+Type=simple
+ExecStart=%h/prj/ns2ds5/bin/ns2ds5 run --exit-on-disconnect
+# A crash restarts; a clean exit (pad unplugged) or "pad held elsewhere" does not.
+Restart=on-abnormal
+RestartSec=1
+# Sandboxing (NoNewPrivileges, Protect*, ...) is left out for now. It was
+# wrongly blamed for Steam seeing a generic "PS5 Controller"; the likely cause
+# was a hidraw permission race (see ns2ds5/hidraw.py). Re-add it as its own
+# change once the race fix is confirmed live, so each test changes one thing.

@@ -1,0 +1,19 @@
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      # No SDL, pad or root needed: the tests stop at the edges of the system.
+      - run: python -W error::DeprecationWarning -m unittest discover -s tests -t .
+      - run: shellcheck -x install.sh uninstall.sh
+      - run: pipx run ruff check --select E,F --ignore E501 ns2ds5 tests bin

@@ -1,0 +1,26 @@
+# ns2ds5 -- install to /etc/udev/rules.d/ (see README).
+#
+# Numbered below 73 on purpose: TAG+="uaccess" only sets a tag, and it is
+# systemd's 73-seat-late.rules that turns the tag into an ACL for the user at
+# the seat. A higher number tags too late and silently does nothing.
+
+# Let the seat user create virtual HID devices -- this is the whole relay.
+KERNEL=="uhid", TAG+="uaccess"
+
+# The virtual DualSense's motion-sensor and touchpad event nodes. systemd tags
+# only the main gamepad node; without this gyro is unreadable to Steam and to
+# test tools. (Its hidraw node is already covered by steam-devices' rules.)
+SUBSYSTEM=="input", ATTRS{id/vendor}=="054c", ATTRS{id/product}=="0ce6|0df2", TAG+="uaccess"
+
+# Start the relay (systemd user unit ns2ds5.service) when a gamepad appears.
+# Not limited to ACTION=="add": systemd needs the tag on every event or it
+# treats the device as gone. The relay exits by itself when the pad leaves,
+# and right away if what appeared is not a gamepad SDL knows (keyboards with
+# joystick interfaces, wheels, ...), so a broad match costs nothing.
+#
+# Any joystick-class input device, except Sony pads (including ns2ds5's own
+# virtual DualSense) and Steam's virtual gamepad:
+SUBSYSTEM=="input", KERNEL=="input*", ENV{ID_INPUT_JOYSTICK}=="1", ATTR{id/vendor}!="054c", ATTR{id/vendor}!="28de", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="ns2ds5.service"
+# Pads SDL drives over raw USB, which may have no input device at all:
+# Nintendo Switch 2 Pro Controller.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="057e", ATTR{idProduct}=="2069", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}+="ns2ds5.service"
