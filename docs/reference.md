@@ -118,8 +118,12 @@ Create. The 8BitDo Ultimate 2 hides its record button, so there L4 is Create.
 
 ## Notes
 
-- Gyro and accelerometer come through calibrated, at the pad's report rate
-  (250 Hz on the Switch 2 Pro). Timestamps are host time: SDL 3.4.18's Switch 2
+- Gyro and accelerometer come through calibrated, at most about 250 times a
+  second, the pace of a real DualSense. Faster pads are averaged in between, and
+  button changes are always passed on at once.
+- A d-pad press lasts at least 25 ms, because some pads report taps too short
+  for a game to see. Longer presses end without delay.
+- Timestamps are host time: SDL 3.4.18's Switch 2
   driver has a counter that wraps every ~72 minutes.
 - Rumble is forwarded as the two classic motors. DualSense HD haptics travel
   over the controller's USB audio interface, which a virtual HID device cannot

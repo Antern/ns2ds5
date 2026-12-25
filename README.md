@@ -134,6 +134,9 @@ the record or share button is Create.
 | Xbox buttons shown in the game | Turn Steam Input off for that game. Some games have their own setting for button icons. |
 | No gyro | Turn Steam Input off for the game, and check that gyro is on in `ns2ds5 config`, tab 4. |
 | No gyro or back buttons on an 8BitDo | Turn it off, then on with **B + Home**, using the dongle. |
+| No gyro in PRAGMATA | It does not work in the hub. Try it while aiming in a level. |
+| Button presses count twice | Steam may show the game a second, Xbox pad. Hide your pad from Steam; see below. |
+| No vibration in one game, but Steam's "Ping" vibrates the pad | The game may only use the DualSense's fine haptics, which ns2ds5 cannot pass on. PRAGMATA sends no ordinary rumble. |
 | Buttons are mixed up, and Steam says "PS5 Controller" | Steam saved a wrong layout; see below. |
 
 **Steam's wrong layout:** close Steam and make a copy of
@@ -141,6 +144,20 @@ the record or share button is Create.
 `SDL_GamepadBind` and delete the line that starts with `030000004c050000e60c`.
 If that line ends with a `"`, keep the `"` at the end of the line before. Start Steam, and do
 not run its controller calibration on the virtual pad.
+
+**Hide your pad from Steam:** Steam can turn the original pad into an extra Xbox
+pad, next to the virtual DualSense. This was seen with the 8BitDo Ultimate 2.
+Close Steam and make a copy of `~/.local/share/Steam/config/config.vdf`. In the
+original, add this line at the very end, just before the last `}`:
+
+```
+"controller_blacklist"		"2dc8/6012"
+```
+
+`2dc8/6012` is the 8BitDo Ultimate 2 turned on with B + Home; `ns2ds5 check` shows
+the numbers of other pads. If the line is already there, add yours after a comma.
+Steam then ignores that pad in all games, but still sees the virtual DualSense.
+Delete the line to undo it.
 
 **Games with Denuvo** can lock you out for a day if you change launch options or
 Proton versions many times. Try things out in another game first.

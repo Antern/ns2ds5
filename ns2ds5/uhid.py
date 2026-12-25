@@ -117,6 +117,7 @@ class Device:
     def __init__(self, *, name, vendor, product, descriptor, features,
                  phys="", uniq="", bus=BUS_USB, version=0x100, before_first_feature=None):
         self.features = dict(features)
+        self.unknown = set()     # feature reports asked for that we do not have
         # Called once, before the first feature report is answered. The driver
         # probing us creates the hidraw node first and the evdev nodes only
         # after its feature reads succeed, so holding the first reply orders
@@ -185,6 +186,7 @@ class Device:
                 r = rep.u.get_report_reply
                 r.id = g.id
                 if payload is None:
+                    self.unknown.add(g.rnum)
                     r.err = errno.EIO
                 else:
                     r.size = len(payload)

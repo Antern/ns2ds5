@@ -11,6 +11,7 @@ from ns2ds5 import uhid
 def fake_device(features, gate=None):
     ours, kernel = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     dev = uhid.Device.__new__(uhid.Device)
+    dev.unknown = set()
     dev.features, dev.started, dev.opened, dev._gate = dict(features), False, False, gate
     dev.fd = ours.fileno()
     dev._sock = ours                       # keep it alive

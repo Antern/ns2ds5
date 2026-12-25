@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
 """The relay loop: SDL source -> PadState -> virtual DualSense, and rumble back.
 
-Event-driven: it sleeps in SDL_WaitEventTimeout and sends one DualSense report
-per controller report (SDL's UPDATE_COMPLETE), so latency is one report and an
-idle pad costs nothing. The uhid side and the control socket are drained
-between waits; their traffic is rare (probe-time feature reads, rumble, the
-config tool).
+Event-driven: it sleeps in SDL_WaitEventTimeout and turns controller reports
+(SDL's UPDATE_COMPLETE) into DualSense reports, at most about 250 a second
+(pacer.py) except that button changes go out at once. The uhid side and the
+control socket are drained between waits; their traffic is rare (probe-time
+feature reads, rumble, the config tool).
 
 The mapping comes from the pad's profile (config.py) and can change while
 running: switching pads or editing the mapping keeps the virtual device, so a
@@ -18,6 +18,7 @@ import signal
 import time
 
 from . import __version__, config, control, dualsense, hidraw, sdl, source, uhid
+from .pacer import Pacer
 from .state import BUTTONS, PadState
 
 WAIT_MS = 4          # also bounds how late a rumble change can be applied
@@ -44,6 +45,7 @@ class Bridge:
         self.src = source.Source(want=want or self.cfg.want(), log=log)
         self.profile = self._effective(config.Profile())
         self.packer = dualsense.Packer(profile=self.profile)
+        self.pacer = Pacer()
         self.dev = None
         self.uniq = None
         self.rumble = (0, 0)
@@ -130,10 +132,13 @@ class Bridge:
         return nodes
 
     def _send(self, state):
+        if state is None:
+            return
         self.dev.send_input(self.packer.pack(state))
         self.stats["reports"] += 1
 
     def _drain_uhid(self):
+        known = len(self.dev.unknown)
         for rtype, data in self.dev.poll():
             if rtype != uhid.RTYPE_OUTPUT:
                 continue
@@ -143,6 +148,9 @@ class Bridge:
                 self.rumble = level
                 self.src.rumble(*level)
                 self.log(f"rumble strong={level[0]} weak={level[1]}")
+        if len(self.dev.unknown) != known:
+            self.log("asked for feature reports we do not have: "
+                     + " ".join(f"0x{n:02x}" for n in sorted(self.dev.unknown)))
 
     def _note_output(self, data):
         """Log each new kind of output report once (id, length, validity
@@ -337,7 +345,8 @@ class Bridge:
                     next_try = time.monotonic() + REOPEN_EVERY
                     if self.src.try_open():
                         self._source_opened()
-                got = sdl.lib.SDL_WaitEventTimeout(ev.buf, WAIT_MS)
+                got = sdl.lib.SDL_WaitEventTimeout(
+                    ev.buf, self.pacer.wait_ms(time.monotonic(), WAIT_MS))
                 while got:
                     was_open = bool(self.src.pad)
                     self._control_event(ev)
@@ -345,11 +354,16 @@ class Bridge:
                         # A pad that left sends one neutral report, so nothing
                         # stays latched while it is gone; the virtual device
                         # itself stays, so the game keeps its controller.
-                        self._send(self.src.state if self.src.pad else PadState())
+                        if self.src.pad:
+                            self._send(self.pacer.add(self.src.state, time.monotonic()))
+                        else:
+                            self.pacer.reset()
+                            self._send(PadState())
                     if not was_open and self.src.pad:
                         self._source_opened()
                     got = sdl.lib.SDL_PollEvent(ev.buf)
                 if self.dev:
+                    self._send(self.pacer.due(time.monotonic()))
                     self._drain_uhid()
                     self._report_rate()
                 if self.server:

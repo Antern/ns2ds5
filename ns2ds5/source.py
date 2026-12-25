@@ -9,6 +9,7 @@ import ctypes as C
 import math
 
 from . import sdl
+from .quiet import Quiet
 from .state import BUTTONS, PadState
 
 # Never bridge these: real Sony pads, and Steam's own virtual gamepad.
@@ -48,6 +49,7 @@ class Source:
     def __init__(self, want=None, log=print):
         self.want = want            # (vid, pid) to insist on, or None for "first eligible"
         self.log = log
+        self.quiet = Quiet(log)
         self.pad = None
         self.pad_id = None
         self.info = None            # (vendor, product, name, serial)
@@ -85,11 +87,13 @@ class Source:
                                      if sdl.lib.SDL_GamepadHasButton(pad, i)]}
             self.log(f"source: {name} {vid:04x}:{pid:04x} sensors={'+'.join(sensors) or 'none'}"
                      f" rumble={'yes' if self.caps['rumble'] else 'no'}")
+            self.quiet.hold(sdl.gamepad_path(jid))
             self.state = PadState(connected=True)
             return True
         return False
 
     def close(self):
+        self.quiet.release()
         if self.pad:
             sdl.lib.SDL_RumbleGamepad(self.pad, 0, 0, 0)
             sdl.lib.SDL_CloseGamepad(self.pad)
