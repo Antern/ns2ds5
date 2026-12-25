@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: MIT
-"""SDL gamepad source: picks a physical pad and turns its reports into PadState.
+"""The physical pad, read through SDL.
 
-Any controller SDL supports works; the Switch 2 Pro is just the first one this
-was built for. Sony pads are skipped by default -- they need no bridge, and our
-own virtual DualSense is one of them.
+Any controller SDL supports works. Sony pads are skipped by default -- they need
+no bridge, and our own virtual DualSense is one of them.
 """
 import ctypes as C
 import math
@@ -12,11 +11,9 @@ from . import sdl
 from .quiet import Quiet
 from .state import BUTTONS, PadState
 
-# Never bridge these: real Sony pads, and Steam's own virtual gamepad.
-SKIP_VENDORS = {0x054C}
-SKIP_IDS = {(0x28DE, 0x11FF)}
+SONY = 0x054C
+STEAM_VIRTUAL_PAD = (0x28DE, 0x11FF)
 
-RAD2DEG = 180.0 / math.pi
 STANDARD_GRAVITY = 9.80665
 
 
@@ -31,115 +28,77 @@ def init():
         raise RuntimeError(f"SDL_Init failed: {sdl.error()}")
 
 
-def eligible(vendor, product, want=None):
+def eligible(vid, pid, want=None):
+    """Whether to relay this pad when nobody picked one by hand."""
     if want:
-        return (vendor, product) == want
-    return vendor not in SKIP_VENDORS and (vendor, product) not in SKIP_IDS
-
-
-def list_pads(active_id=None, want=None):
-    """Every gamepad SDL sees, as dicts for display and the control socket."""
-    return [{"id": jid, "vid": vid, "pid": pid, "name": name, "type": sdl.gamepad_type(jid),
-             "path": sdl.gamepad_path(jid), "active": jid == active_id,
-             "eligible": eligible(vid, pid), "preferred": (vid, pid) == want}
-            for jid, vid, pid, name in sdl.gamepads()]
+        return (vid, pid) == want
+    return vid != SONY and (vid, pid) != STEAM_VIRTUAL_PAD
 
 
 class Source:
     def __init__(self, want=None, log=print):
-        self.want = want            # (vid, pid) to insist on, or None for "first eligible"
+        self.want = want            # (vid, pid) to insist on, or None for the first eligible
         self.log = log
         self.quiet = Quiet(log)
-        self.pad = None
-        self.pad_id = None
-        self.info = None            # (vendor, product, name, serial)
-        self.caps = {}              # {"gyro", "accel", "rumble": bool, "type": str, "buttons": [str]}
-        self.state = PadState()
-        self._f3 = (C.c_float * 3)()
+        self.pad = None             # SDL's handle while open, and what we know about it:
+        self.id = None
+        self.info = None            # (vid, pid, name, serial)
+        self.caps = {}              # {"gyro", "accel", "rumble": bool, "buttons": [str]}
 
-    # -- connection -------------------------------------------------------
-
-    def try_open(self, only_id=None):
-        """Open the first eligible pad, or exactly only_id (any vendor: the
-        user picked it)."""
-        if self.pad:
-            return True
+    def open(self, only_id=None):
+        """Open the first eligible pad, or exactly only_id (any make: the user
+        picked it). Returns whether that worked."""
         for jid, vid, pid, name in sdl.gamepads():
-            if only_id is not None:
-                if jid != only_id:
-                    continue
-            elif not eligible(vid, pid, self.want):
+            if jid != only_id if only_id is not None else not eligible(vid, pid, self.want):
                 continue
             pad = sdl.lib.SDL_OpenGamepad(jid)
-            if not pad:
-                self.log(f"cannot open {name} {vid:04x}:{pid:04x}: {sdl.error()}")
-                continue
-            serial = (sdl.lib.SDL_GetGamepadSerial(pad) or b"").decode(errors="replace")
-            self.pad, self.pad_id, self.info = pad, jid, (vid, pid, name, serial)
-            sensors = []
-            for kind, label in ((sdl.SENSOR_GYRO, "gyro"), (sdl.SENSOR_ACCEL, "accel")):
-                if sdl.lib.SDL_GamepadHasSensor(pad, kind) and \
-                        sdl.lib.SDL_SetGamepadSensorEnabled(pad, kind, True):
-                    sensors.append(label)
-            self.caps = {"gyro": "gyro" in sensors, "accel": "accel" in sensors,
-                         "rumble": sdl.has_rumble(pad), "type": sdl.gamepad_type(jid),
-                         "buttons": [b for i, b in enumerate(BUTTONS)
-                                     if sdl.lib.SDL_GamepadHasButton(pad, i)]}
-            self.log(f"source: {name} {vid:04x}:{pid:04x} sensors={'+'.join(sensors) or 'none'}"
-                     f" rumble={'yes' if self.caps['rumble'] else 'no'}")
-            self.quiet.hold(sdl.gamepad_path(jid))
-            self.state = PadState(connected=True)
-            return True
+            if pad:
+                self._opened(pad, jid, vid, pid, name)
+                return True
+            self.log(f"cannot open {name} {vid:04x}:{pid:04x}: {sdl.error()}")
         return False
+
+    def _opened(self, pad, jid, vid, pid, name):
+        serial = (sdl.lib.SDL_GetGamepadSerial(pad) or b"").decode(errors="replace")
+        self.pad, self.id, self.info = pad, jid, (vid, pid, name, serial)
+        self.caps = {
+            "gyro": sdl.lib.SDL_SetGamepadSensorEnabled(pad, sdl.SENSOR_GYRO, True),
+            "accel": sdl.lib.SDL_SetGamepadSensorEnabled(pad, sdl.SENSOR_ACCEL, True),
+            "rumble": sdl.has_rumble(pad),
+            "buttons": [b for i, b in enumerate(BUTTONS) if sdl.lib.SDL_GamepadHasButton(pad, i)]}
+        sensors = "+".join(k for k in ("gyro", "accel") if self.caps[k]) or "none"
+        self.log(f"source: {name} {vid:04x}:{pid:04x} sensors={sensors}"
+                 f" rumble={'yes' if self.caps['rumble'] else 'no'}")
+        self.quiet.hold(sdl.gamepad_path(jid))
 
     def close(self):
         self.quiet.release()
         if self.pad:
-            sdl.lib.SDL_RumbleGamepad(self.pad, 0, 0, 0)
+            self.rumble(0, 0)
             sdl.lib.SDL_CloseGamepad(self.pad)
-        self.pad = self.pad_id = self.info = None
+        self.pad = self.id = self.info = None
         self.caps = {}
-        self.state = PadState()
 
-    # -- events -----------------------------------------------------------
+    def read(self, timestamp_ns):
+        """The pad's state now. The time is the host's, not the pad's own counter:
+        SDL 3.4.18's Switch 2 driver passes a 32-bit microsecond counter that
+        wraps every ~72 minutes (fixed in 3.4.22)."""
+        axes = [sdl.lib.SDL_GetGamepadAxis(self.pad, i) / 32767 for i in range(6)]
+        return PadState(
+            {b for i, b in enumerate(BUTTONS) if sdl.lib.SDL_GetGamepadButton(self.pad, i)},
+            *(max(-1.0, v) for v in axes[:4]), *(max(0.0, v) for v in axes[4:]),
+            gyro=tuple(math.degrees(v) for v in self._sensor(sdl.SENSOR_GYRO, (0.0, 0.0, 0.0))),
+            accel=tuple(v / STANDARD_GRAVITY
+                        for v in self._sensor(sdl.SENSOR_ACCEL, (0.0, STANDARD_GRAVITY, 0.0))),
+            timestamp_ns=timestamp_ns)
 
-    def handle(self, ev):
-        """Feed one SDL event. Returns True when a fresh state is ready to send
-        (one per controller report) or the pad went away."""
-        t = ev.type
-        if t == sdl.EV_GAMEPAD_UPDATE_COMPLETE and self.pad and ev.which == self.pad_id:
-            self._snapshot(ev.timestamp_ns)
-            return True
-        if t == sdl.EV_GAMEPAD_REMOVED and self.pad and ev.which == self.pad_id:
-            self.log("source disconnected")
-            self.close()
-            return True
-        if t == sdl.EV_GAMEPAD_ADDED and not self.pad:
-            return self.try_open()
-        return False
-
-    def _snapshot(self, ts):
-        p, lib, s = self.pad, sdl.lib, self.state
-        s.buttons = {b for i, b in enumerate(BUTTONS) if lib.SDL_GetGamepadButton(p, i)}
-        ax = [lib.SDL_GetGamepadAxis(p, i) for i in range(6)]
-        s.lx, s.ly, s.rx, s.ry = (max(-1.0, a / 32767.0) for a in ax[:4])
-        s.lt, s.rt = max(0.0, ax[4] / 32767.0), max(0.0, ax[5] / 32767.0)
-        if lib.SDL_GetGamepadSensorData(p, sdl.SENSOR_GYRO, self._f3, 3):
-            s.gyro = tuple(v * RAD2DEG for v in self._f3)
-        if lib.SDL_GetGamepadSensorData(p, sdl.SENSOR_ACCEL, self._f3, 3):
-            s.accel = tuple(v / STANDARD_GRAVITY for v in self._f3)
-        # Host time of the report, not the pad's own counter: SDL 3.4.18's
-        # Switch 2 driver passes a 32-bit microsecond counter that wraps every
-        # ~72 minutes (fixed in 3.4.22).
-        s.timestamp_ns = ts
-        s.connected = True
-
-    # -- output -----------------------------------------------------------
+    def _sensor(self, kind, missing):
+        values = (C.c_float * 3)()
+        return values if sdl.lib.SDL_GetGamepadSensorData(self.pad, kind, values, 3) else missing
 
     def rumble(self, strong, weak):
         """Levels 0..255. Held until changed, like real hardware -- SDL caps a
         single request at ~65 s, which is longer than any game effect."""
         if self.pad:
             sdl.lib.SDL_RumbleGamepad(self.pad, strong * 257, weak * 257,
-                                      sdl.MAX_RUMBLE_MS if (strong or weak) else 0)
-
+                                      sdl.MAX_RUMBLE_MS if strong or weak else 0)

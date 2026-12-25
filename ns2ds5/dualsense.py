@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Descriptor and feature-report bytes captured from a real DualSense, via
 # flydigi-apex4-linux (MIT); report layouts after inputtino (MIT) -- see NOTICE.
-"""The DualSense target: what to create, how to answer, how to pack a report.
+"""The DualSense as games see it: its identity, its reports, and creating one.
+
+    create()               a virtual DualSense
+    Packer.pack(state)     what our pad does      -> input report for the game
+    unpack(report)         the same back, for showing what a game reads
+    rumble_from_output()   output report of a game -> motor levels
 
 The descriptor and feature blobs are served verbatim because hosts compare
 bytes; invented ones do not work. Two of them are adjusted on purpose:
@@ -18,8 +23,8 @@ import hashlib
 import math
 import struct
 
+from . import hidraw, uhid
 from .config import Profile
-from .state import PadState
 
 VENDOR = 0x054C
 PRODUCT = 0x0CE6
@@ -53,35 +58,6 @@ _FEATURES = {
                         "48020000000000000000003006000001000300101003000600000000000000"),
 }
 
-# Input report 0x01 (USB), 64 bytes. Offsets include the report id.
-REPORT_LEN = 64
-# byte 8: hat in the low nibble, face buttons above it
-SQUARE, CROSS, CIRCLE, TRIANGLE = 0x10, 0x20, 0x40, 0x80
-# byte 9
-L1, R1, L2, R2, CREATE, OPTIONS, L3, R3 = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
-# byte 10 (Edge adds the upper nibble)
-PS, TOUCHPAD, MUTE = 0x01, 0x02, 0x04
-EDGE_FN1, EDGE_FN2, EDGE_LPADDLE, EDGE_RPADDLE = 0x10, 0x20, 0x40, 0x80
-HAT_NEUTRAL = 8
-
-# DualSense control (config.TARGETS) -> (byte offset, mask). Which pad button
-# drives which control is the profile's business (config.Profile); the d-pad
-# and L2/R2 are handled separately because they are not plain bits.
-TARGET_BITS = {
-    "cross": (8, CROSS), "circle": (8, CIRCLE), "square": (8, SQUARE), "triangle": (8, TRIANGLE),
-    "l1": (9, L1), "r1": (9, R1), "create": (9, CREATE), "options": (9, OPTIONS),
-    "l3": (9, L3), "r3": (9, R3),
-    "ps": (10, PS), "touchpad": (10, TOUCHPAD), "mute": (10, MUTE),
-}
-EDGE_TARGET_BITS = {
-    "lpaddle": (10, EDGE_LPADDLE), "rpaddle": (10, EDGE_RPADDLE),
-    "fn1": (10, EDGE_FN1), "fn2": (10, EDGE_FN2),
-}
-
-_HAT = {(0, -1): 0, (1, -1): 1, (1, 0): 2, (1, 1): 3,
-        (0, 1): 4, (-1, 1): 5, (-1, 0): 6, (-1, -1): 7}
-
-
 def _s16(b, off):
     return struct.unpack_from("<h", b, off)[0]
 
@@ -104,7 +80,7 @@ def _symmetric_calibration(blob):
 CALIBRATION = _symmetric_calibration(_FEATURES[0x05])
 
 
-def scales(calibration=CALIBRATION):
+def _scales(calibration):
     """Raw units per deg/s (per gyro axis) and per g (per accel axis), derived
     the way hid-playstation and SDL derive them from report 0x05."""
     speed_2x = _s16(calibration, 18) + _s16(calibration, 20)
@@ -114,6 +90,9 @@ def scales(calibration=CALIBRATION):
     return gyro, accel
 
 
+GYRO_SCALE, ACCEL_SCALE = _scales(CALIBRATION)
+
+
 def mac_for(seed: str) -> bytes:
     """A stable, locally administered, unicast address derived from seed."""
     h = bytearray(hashlib.sha256(b"ns2ds5:" + seed.encode()).digest()[:6])
@@ -121,97 +100,119 @@ def mac_for(seed: str) -> bytes:
     return bytes(h)
 
 
-def mac_str(mac: bytes) -> str:
-    return ":".join(f"{x:02x}" for x in reversed(mac))  # reports store it LSB first
-
-
 def features(mac: bytes):
     """Feature replies keyed by report id, id byte prepended exactly once."""
-    blobs = dict(_FEATURES)
-    blobs[0x05] = CALIBRATION
-    blobs[0x09] = mac + blobs[0x09][6:]
-    blobs[0x0B] = mac + blobs[0x0B][6:]
+    blobs = {**_FEATURES, 0x05: CALIBRATION,
+             0x09: mac + _FEATURES[0x09][6:], 0x0B: mac + _FEATURES[0x0B][6:]}
     return {rid: bytes([rid]) + blob for rid, blob in blobs.items()}
+
+
+def create(identity, phys, *, edge=False, on_ready=lambda seconds: None):
+    """A virtual DualSense. The same identity always gets the same address, so
+    hosts recognise it again. on_ready is told how long its hidraw node took to
+    become usable, or None if it did not (see hidraw.py)."""
+    mac = mac_for(identity)
+    uniq = ":".join(f"{x:02x}" for x in reversed(mac))     # reports store it LSB first
+    return uhid.Device(
+        name=NAME_EDGE if edge else NAME, vendor=VENDOR, product=PRODUCT_EDGE if edge else PRODUCT,
+        descriptor=DESCRIPTOR, features=features(mac), phys=phys, uniq=uniq,
+        before_first_feature=lambda: on_ready(hidraw.wait_ready(uniq)))
+
+
+# -- input report 0x01, from the pad to the game ------------------------------
+
+REPORT_LEN = 64
+# id, both sticks, both triggers, sequence number; buttons; gyro, accel; time
+_INPUT = struct.Struct("<8B 3s 5x 3h 3h I")
+
+# Controls that are one bit: (byte, mask). The d-pad is a number instead, in the
+# low half of byte 8.
+SQUARE, CROSS, CIRCLE, TRIANGLE = 0x10, 0x20, 0x40, 0x80
+L1, R1, L2, R2, CREATE, OPTIONS, L3, R3 = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80
+PS, TOUCHPAD, MUTE = 0x01, 0x02, 0x04
+EDGE_FN1, EDGE_FN2, EDGE_LPADDLE, EDGE_RPADDLE = 0x10, 0x20, 0x40, 0x80
+BITS = {
+    "square": (8, SQUARE), "cross": (8, CROSS), "circle": (8, CIRCLE), "triangle": (8, TRIANGLE),
+    "l1": (9, L1), "r1": (9, R1), "l2": (9, L2), "r2": (9, R2),
+    "create": (9, CREATE), "options": (9, OPTIONS), "l3": (9, L3), "r3": (9, R3),
+    "ps": (10, PS), "touchpad": (10, TOUCHPAD), "mute": (10, MUTE),
+    "fn1": (10, EDGE_FN1), "fn2": (10, EDGE_FN2),
+    "lpaddle": (10, EDGE_LPADDLE), "rpaddle": (10, EDGE_RPADDLE),
+}
+# (right - left, down - up) -> the d-pad's number, clockwise from up
+HAT = {(0, -1): 0, (1, -1): 1, (1, 0): 2, (1, 1): 3,
+       (0, 1): 4, (-1, 1): 5, (-1, 0): 6, (-1, -1): 7}
+HAT_NEUTRAL = 8
+
+TRIGGER_AS_BUTTON = 0.5      # a trigger mapped to a button presses it from half way
 
 
 def _u8_axis(v):
     return max(0, min(255, round((v + 1.0) * 127.5)))
 
 
-def _clamp16(v):
-    return max(-32768, min(32767, round(v)))
+def _s16_scaled(values, scales):
+    return [max(-32768, min(32767, round(v * k))) for v, k in zip(values, scales)]
 
 
-def _deadzone(x, y, dz):
+def _deadzone(x, y, size):
     """Radial deadzone, rescaled so the stick still reaches full deflection."""
-    if dz <= 0.0:
+    tilt = math.hypot(x, y)
+    if size <= 0.0:
         return x, y
-    m = math.hypot(x, y)
-    if m <= dz:
+    if tilt <= size:
         return 0.0, 0.0
-    k = min(1.0, (m - dz) / (1.0 - dz)) / m
+    k = min(1.0, (tilt - size) / (1.0 - size)) / tilt
     return x * k, y * k
 
 
-TRIGGER_AS_BUTTON = 0.5      # a trigger mapped to a button presses it from half way
-
-
 class Packer:
-    """PadState (pad buttons) -> input report 0x01, through a Profile.
-    Holds the sequence counter. set_profile() may be called between reports."""
+    """Turns PadStates into input reports, through a Profile."""
 
-    def __init__(self, edge=False, calibration=CALIBRATION, profile=None):
-        self.gyro_scale, self.accel_scale = scales(calibration)
+    def __init__(self, profile=None):
         self.seq = 0
-        self.set_profile(profile or Profile(target="edge" if edge else "dualsense"))
+        self.set_profile(profile or Profile())
 
     def set_profile(self, profile):
         self.profile = profile
-        self.edge = profile.edge
-        self.targets = profile.resolved()            # pad button -> control
-        self.bits = dict(TARGET_BITS, **(EDGE_TARGET_BITS if self.edge else {}))
+        self.controls = profile.resolved()           # pad button -> DualSense control
 
-    def controls(self, s: PadState):
-        """The set of DualSense controls the pad state presses."""
-        return {self.targets[b] for b in s.buttons if b in self.targets}
-
-    def pack(self, s: PadState) -> bytes:
-        p = self.profile
-        on = self.controls(s)
-        lx, ly = _deadzone(s.lx, s.ly, p.deadzone)
-        rx, ry = _deadzone(s.rx, s.ry, p.deadzone)
+    def _pressed(self, s):
+        """(controls that are on, how far L2 is pulled, how far R2 is)."""
+        on = {self.controls[b] for b in s.buttons if b in self.controls}
         pull = {"l2": 0.0, "r2": 0.0}
-        for name, v in (("ltrigger", s.lt), ("rtrigger", s.rt)):
-            t = self.targets.get(name)
-            if t in pull:                        # stays analog, also when swapped
-                pull[t] = max(pull[t], min(1.0, v))
-            elif t and v > max(p.trigger_threshold, TRIGGER_AS_BUTTON):
-                on.add(t)
-        lt = 1.0 if "l2" in on else pull["l2"]
-        rt = 1.0 if "r2" in on else pull["r2"]
+        for button, v in (("ltrigger", s.lt), ("rtrigger", s.rt)):
+            control = self.controls.get(button)
+            if control in pull:                      # stays analog, also when swapped
+                pull[control] = max(pull[control], min(1.0, v))
+            elif control and v > max(self.profile.trigger_threshold, TRIGGER_AS_BUTTON):
+                on.add(control)
+        for control, v in pull.items():
+            if control in on:                        # a button mapped to L2 pulls it fully
+                pull[control] = 1.0
+            elif v > self.profile.trigger_threshold and round(v * 255):
+                on.add(control)
+        return on, pull["l2"], pull["r2"]
+
+    def pack(self, s) -> bytes:
+        p = self.profile
+        on, l2, r2 = self._pressed(s)
+        sticks = _deadzone(s.lx, s.ly, p.deadzone) + _deadzone(s.rx, s.ry, p.deadzone)
+        buttons = bytearray(3)
+        buttons[0] = HAT.get((("right" in on) - ("left" in on), ("down" in on) - ("up" in on)),
+                             HAT_NEUTRAL)
+        for control in on & BITS.keys():
+            byte, mask = BITS[control]
+            buttons[byte - 8] |= mask
         r = bytearray(REPORT_LEN)
-        r[0] = 0x01
-        r[1], r[2], r[3], r[4] = (_u8_axis(lx), _u8_axis(ly), _u8_axis(rx), _u8_axis(ry))
-        r[5], r[6] = round(lt * 255), round(rt * 255)
-        r[7] = self.seq
-        dx = ("right" in on) - ("left" in on)
-        dy = ("down" in on) - ("up" in on)
-        r[8] = _HAT.get((dx, dy), HAT_NEUTRAL)
-        for c in on:
-            m = self.bits.get(c)
-            if m:
-                r[m[0]] |= m[1]
-        if lt > p.trigger_threshold and r[5]:
-            r[9] |= L2
-        if rt > p.trigger_threshold and r[6]:
-            r[9] |= R2
-        gyro = s.gyro if p.gyro else (0.0, 0.0, 0.0)
-        for i in range(3):
-            struct.pack_into("<h", r, 16 + 2 * i, _clamp16(gyro[i] * self.gyro_scale[i]))
-            struct.pack_into("<h", r, 22 + 2 * i, _clamp16(s.accel[i] * self.accel_scale[i]))
-        # Units of 1/3 us; hid-playstation divides deltas by 3. Leaving it
-        # static makes the motion device look dead.
-        struct.pack_into("<I", r, 28, (s.timestamp_ns * 3 // 1000) & 0xFFFFFFFF)
+        _INPUT.pack_into(
+            r, 0, 0x01, *map(_u8_axis, sticks), round(l2 * 255), round(r2 * 255), self.seq,
+            bytes(buttons),
+            *_s16_scaled(s.gyro if p.gyro else (0.0, 0.0, 0.0), GYRO_SCALE),
+            *_s16_scaled(s.accel, ACCEL_SCALE),
+            # Units of 1/3 us; hid-playstation divides deltas by 3. Leaving it
+            # static makes the motion device look dead.
+            (s.timestamp_ns * 3 // 1000) & 0xFFFFFFFF)
         r[33] = r[37] = 0x80                 # no touch contacts
         r[53] = 0x2A                         # wired: full, charging done
         r[54] = 0x0C
@@ -219,7 +220,26 @@ class Packer:
         return bytes(r)
 
 
-# Output report 0x02 (USB). Offsets relative to the report id.
+def unpack(report):
+    """What a game reads from an input report: controls pressed, sticks -1..1
+    and triggers 0..1, gyro in deg/s, accel in g. None for any other report."""
+    if len(report) < REPORT_LEN or report[0] != 0x01:
+        return None
+    _, lx, ly, rx, ry, l2, r2, _, _, *motion, _ = _INPUT.unpack_from(report)
+    controls = [c for c, (byte, mask) in BITS.items() if report[byte] & mask]
+    for (x, y), number in HAT.items():
+        if report[8] & 0x0F == number:
+            controls += ["up"] * (y < 0) + ["down"] * (y > 0) + ["left"] * (x < 0) + ["right"] * (x > 0)
+    return {
+        "controls": controls,
+        "axes": [(v - 127.5) / 127.5 for v in (lx, ly, rx, ry)] + [l2 / 255, r2 / 255],
+        "gyro": [v / k for v, k in zip(motion[:3], GYRO_SCALE)],
+        "accel": [v / k for v, k in zip(motion[3:], ACCEL_SCALE)],
+    }
+
+
+# -- output report 0x02, from the game to the pad -----------------------------
+
 FLAG0_MOTOR, FLAG0_RUMBLE_NOT_HAPTICS = 0x01, 0x02
 FLAG2_COMPATIBLE_VIBRATION = 0x04
 
@@ -238,3 +258,11 @@ def rumble_from_output(data):
     if not (flag0 or flag1 or flag2) and not (left or right):
         return 0, 0
     return None
+
+
+def rumble_report(strong, weak):
+    """The output report with which a game sets the motors, 0..255 each. The
+    stop is Steam's: no flags, zero motors."""
+    r = bytearray(48)
+    r[0], r[1], r[3], r[4] = 0x02, FLAG0_MOTOR if strong or weak else 0, weak, strong
+    return bytes(r)

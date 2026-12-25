@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Finding our virtual pad's hidraw node, and waiting until it is usable.
+"""Finding HID devices and their nodes in sysfs, and waiting until our own is usable.
 
 Why wait: Steam (and any SDL program) picks a DualSense up through SDL. SDL's
 DualSense driver needs the raw HID node; if that is not usable yet, SDL takes
@@ -18,42 +18,53 @@ import glob
 import os
 import time
 
+OURS = "HID_PHYS=ns2ds5/"        # how to find the pad of a running relay
 
-def node_for(uniq):
-    """/dev/hidrawN of the hid device whose HID_UNIQ is uniq, or None."""
-    for ue in glob.glob("/sys/bus/hid/devices/*/uevent"):
+
+def find(prefix):
+    """The sysfs directory of the HID device with a uevent line that starts with
+    prefix, such as "HID_UNIQ=...", or None."""
+    for path in glob.glob("/sys/bus/hid/devices/*/uevent"):
         try:
-            if f"HID_UNIQ={uniq}\n" not in open(ue).read():
-                continue
+            with open(path) as f:
+                if any(line.startswith(prefix) for line in f):
+                    return os.path.dirname(path)
         except OSError:
-            continue
-        nodes = glob.glob(os.path.join(os.path.dirname(ue), "hidraw", "hidraw*"))
-        if nodes:
-            return f"/dev/{os.path.basename(nodes[0])}"
+            continue             # unplugged just now
     return None
 
 
-def _udev_done(node):
+def node(device):
+    """/dev/hidrawN of a HID device's sysfs directory, or None."""
+    found = glob.glob(f"{device}/hidraw/hidraw*") if device else []
+    return "/dev/" + os.path.basename(found[0]) if found else None
+
+
+def event_nodes(device):
+    """/dev/input/event* of a HID device's sysfs directory."""
+    return sorted("/dev/input/" + os.path.basename(path)
+                  for path in glob.glob(f"{device}/input/input*/event*"))
+
+
+def _udev_done(path):
     """udev has finished processing the node: its database entry exists.
     (Written at the end of rule processing, after the uaccess ACL.)"""
     try:
-        st = os.stat(node)
-    except OSError:
+        number = os.stat(path).st_rdev
+    except FileNotFoundError:
         return False
-    return os.path.exists(f"/run/udev/data/c{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}")
+    return os.path.exists(f"/run/udev/data/c{os.major(number)}:{os.minor(number)}")
 
 
-def wait_ready(uniq, timeout=2.0, settle=0.05, log=None):
-    """Block until our hidraw node is readable and writable by us and udev is
-    done with it, or until timeout. Returns how long it took (seconds) or None
-    on timeout -- the caller carries on either way; a late start beats none."""
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        node = node_for(uniq)
-        if node and os.access(node, os.R_OK | os.W_OK) and _udev_done(node):
+def wait_ready(uniq, timeout=2.0, settle=0.05):
+    """Block until the hidraw node of the device with this HID_UNIQ is usable by
+    us and udev is done with it. Returns the seconds it took, or None on timeout:
+    carry on then too, a late start beats none."""
+    start = time.monotonic()
+    while time.monotonic() - start < timeout:
+        path = node(find(f"HID_UNIQ={uniq}"))
+        if path and os.access(path, os.R_OK | os.W_OK) and _udev_done(path):
             time.sleep(settle)       # let inotify watchers see the ACL change
-            return time.monotonic() - t0
+            return time.monotonic() - start
         time.sleep(0.005)
-    if log:
-        log(f"hidraw node for {uniq} not usable after {timeout:.0f}s; continuing")
     return None

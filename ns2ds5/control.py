@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""The relay's control socket: how `ns2ds5 config` talks to a running relay.
-
-The relay owns the pad (USB pads allow one owner), so the tool never opens it
-itself; it asks the relay instead. That keeps the virtual DualSense in place
-while you configure -- no dropout, and a running game sees every change.
+"""Messages between `ns2ds5 config` and a running relay: both ends of the socket.
+What can be asked is in remote.py.
 
 Protocol: a Unix stream socket, one JSON object per line each way.
 Requests carry "cmd"; every request gets exactly one reply with "ok" (and "re"
@@ -15,12 +12,19 @@ the relay's SDL and uhid handling stay single-threaded.
 """
 import json
 import os
+import select
 import socket
+import time
 
 RUNTIME_DIR = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/ns2ds5-{os.getuid()}",
                            "ns2ds5")
 DEFAULT_PATH = os.path.join(RUNTIME_DIR, "control.sock")
 MAX_LINE = 1 << 16
+REPLY_TIMEOUT = 2.0
+
+
+class Refused(Exception):
+    """A request that cannot be done, with the reason as shown to the user."""
 
 
 class Client:
@@ -42,23 +46,17 @@ class Server:
     """handler(client, request) -> reply dict. Replies get "ok": True unless
     they set it; an exception becomes {"ok": False, "error": ...}."""
 
-    def __init__(self, path, handler, log=print):
+    def __init__(self, path, handler):
         self.path = path
         self.handler = handler
-        self.log = log
         self.clients = []
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         if os.path.exists(path):
             # A live relay answers; a stale socket from a crash does not.
-            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                probe.connect(path)
-                probe.close()
-                raise RuntimeError(f"another relay is already running ({path})")
-            except (ConnectionRefusedError, FileNotFoundError):
-                os.unlink(path)
-            finally:
-                probe.close()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                if probe.connect_ex(path) == 0:
+                    raise RuntimeError(f"another relay is already running ({path})")
+            os.unlink(path)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.bind(path)
         os.chmod(path, 0o600)
@@ -107,6 +105,8 @@ class Server:
         try:
             reply = self.handler(c, req) or {}
             reply.setdefault("ok", True)
+        except Refused as e:
+            reply = {"ok": False, "error": str(e)}
         except Exception as e:                      # report, don't kill the relay
             reply = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         reply["re"] = cmd
@@ -121,12 +121,8 @@ class Server:
             c.wbuf = c.wbuf[n:]
 
     def _drop(self, c):
-        try:
-            c.sock.close()
-        except OSError:
-            pass
-        if c in self.clients:
-            self.clients.remove(c)
+        c.sock.close()
+        self.clients.remove(c)
 
     def broadcast(self, obj, want=lambda c: True):
         for c in list(self.clients):
@@ -147,12 +143,11 @@ class Server:
 
 
 class Connection:
-    """Client side, used by the config tool. Blocking requests, non-blocking
-    event reads (fileno() for select)."""
+    """The config tool's end. Requests wait for their reply; events that arrive
+    meanwhile are kept for poll_events()."""
 
-    def __init__(self, path=DEFAULT_PATH, timeout=2.0):
+    def __init__(self, path=DEFAULT_PATH):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(timeout)
         self.sock.connect(path)
         self.buf = b""
         self.events = []
@@ -160,46 +155,40 @@ class Connection:
     def fileno(self):
         return self.sock.fileno()
 
-    def _recv(self, block):
-        """Messages from one recv; None if nothing arrived (timeout/would block)."""
-        if block:
-            self.sock.setblocking(True)
-            self.sock.settimeout(2.0)
-        else:
-            self.sock.setblocking(False)
+    def _receive(self, timeout):
+        """The next messages; none if the time ran out."""
+        self.sock.settimeout(timeout)
         try:
             data = self.sock.recv(65536)
-        except (BlockingIOError, socket.timeout):
-            return None
+        except (BlockingIOError, TimeoutError):
+            return []
         if not data:
             raise ConnectionError("relay went away")
-        self.buf += data
-        msgs = []
-        while b"\n" in self.buf:
-            line, self.buf = self.buf.split(b"\n", 1)
-            msgs.append(json.loads(line))
-        return msgs
+        *lines, self.buf = (self.buf + data).split(b"\n")
+        return [json.loads(line) for line in lines]
 
     def request(self, cmd, **kw):
-        self.sock.setblocking(True)
-        self.sock.settimeout(2.0)
+        self.sock.settimeout(REPLY_TIMEOUT)
         self.sock.sendall(json.dumps(dict(kw, cmd=cmd)).encode() + b"\n")
-        while True:
-            msgs = self._recv(True)
-            if msgs is None:
+        deadline = time.monotonic() + REPLY_TIMEOUT
+        reply = None
+        while reply is None:
+            left = deadline - time.monotonic()
+            if left <= 0:
                 raise TimeoutError(f"relay did not answer {cmd!r}")
-            for msg in msgs:
+            for msg in self._receive(left):
                 if "ev" in msg:
                     self.events.append(msg)
                 elif msg.get("re") == cmd:
-                    return msg
+                    reply = msg
+        return reply
 
     def poll_events(self):
         """Every event received so far, without blocking."""
-        while (msgs := self._recv(False)):
-            self.events += [m for m in msgs if "ev" in m]
-        out, self.events = self.events, []
-        return out
+        while select.select([self.sock], [], [], 0)[0]:
+            self.events += [m for m in self._receive(0) if "ev" in m]
+        events, self.events = self.events, []
+        return events
 
     def close(self):
         self.sock.close()

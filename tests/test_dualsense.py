@@ -5,6 +5,7 @@ import struct
 import unittest
 
 from ns2ds5 import dualsense as ds
+from ns2ds5.config import Profile
 from ns2ds5.state import PadState
 
 
@@ -25,14 +26,14 @@ class Calibration(unittest.TestCase):
 
     def test_scales_match_kernel_formula(self):
         # hid-playstation: deg/s = raw * speed_2x / (|plus| + |minus|)
-        gyro, accel = ds.scales()
+        gyro, accel = (ds.GYRO_SCALE, ds.ACCEL_SCALE)
         for g in gyro:
             self.assertAlmostEqual(g, 16.4, delta=0.1)
         for a in accel:
             self.assertAlmostEqual(a, 8192, delta=40)
 
     def test_gyro_round_trip(self):
-        gyro, _ = ds.scales()
+        gyro, _ = (ds.GYRO_SCALE, ds.ACCEL_SCALE)
         r = ds.Packer().pack(PadState(gyro=(100.0, -50.0, 3.0)))
         back = [s16(r, 16 + 2 * i) / gyro[i] for i in range(3)]
         for want, got in zip((100.0, -50.0, 3.0), back):
@@ -84,7 +85,7 @@ class InputReport(unittest.TestCase):
     def test_paddles_only_on_edge(self):
         st = PadState(buttons={"lpaddle1", "rpaddle1"})
         self.assertEqual(ds.Packer().pack(st)[10] & 0xF0, 0)
-        self.assertEqual(ds.Packer(edge=True).pack(st)[10] & 0xF0,
+        self.assertEqual(ds.Packer(Profile(target="edge")).pack(st)[10] & 0xF0,
                          ds.EDGE_LPADDLE | ds.EDGE_RPADDLE)
 
     def test_timestamp_third_microseconds(self):

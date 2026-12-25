@@ -16,13 +16,13 @@ plus a few tweaks. Stored as TOML in ~/.config/ns2ds5/config.toml:
 
 Pad buttons use SDL's positional names (state.INPUTS), so one vocabulary
 covers every controller. Anything not listed in [map] keeps the default.
-Python reads TOML (tomllib) but cannot write it, so save() writes this small
-subset itself.
 """
+import json
 import os
 import tomllib
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 
+from . import pads
 from .state import INPUTS
 
 CONFIG_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
@@ -48,54 +48,6 @@ TARGET_LABELS = {
     "fn1": "Edge Fn left", "fn2": "Edge Fn right", "none": "(nothing)",
 }
 
-# What SDL calls each pad button, and what it usually is on common pads.
-BUTTON_LABELS = {
-    "south": "bottom face", "east": "right face", "west": "left face", "north": "top face",
-    "back": "back / select / -", "guide": "guide / home", "start": "start / +",
-    "lstick": "left stick click", "rstick": "right stick click",
-    "lshoulder": "left bumper", "rshoulder": "right bumper",
-    "ltrigger": "left trigger", "rtrigger": "right trigger",
-    "up": "d-pad up", "down": "d-pad down", "left": "d-pad left", "right": "d-pad right",
-    "misc1": "share / capture", "misc2": "extra 2",
-    "rpaddle1": "right paddle 1", "lpaddle1": "left paddle 1",
-    "rpaddle2": "right paddle 2", "lpaddle2": "left paddle 2",
-    "touchpad": "touchpad click",
-    "misc3": "extra 3", "misc4": "extra 4", "misc5": "extra 5", "misc6": "extra 6",
-}
-
-# What is printed on the pads we know. SDL numbers paddles differently per pad:
-# "right paddle 1" is GR on a Switch 2 Pro but the small R4 on an Ultimate 2,
-# so without these names people map the wrong button.
-_ULTIMATE2 = {
-    "south": "A", "east": "B", "west": "X", "north": "Y",
-    "rpaddle2": "PR (right, back)", "lpaddle2": "PL (left, back)",
-    "rpaddle1": "R4 (small, by RB)", "lpaddle1": "L4 (small, by LB)",
-    "lshoulder": "LB", "rshoulder": "RB", "ltrigger": "LT", "rtrigger": "RT",
-    "back": "- (minus)", "start": "+ (plus)", "guide": "Home",
-}
-PAD_NAMES = {
-    (0x2DC8, 0x6012): _ULTIMATE2,        # 2.4 GHz dongle, D-input
-    (0x2DC8, 0x6011): _ULTIMATE2,        # Bluetooth
-    (0x057E, 0x2069): {
-        "south": "B", "east": "A", "west": "Y", "north": "X",
-        "back": "- (minus)", "start": "+ (plus)", "guide": "Home",
-        "misc1": "Capture", "misc2": "C",
-        "rpaddle1": "GR (right, back)", "lpaddle1": "GL (left, back)",
-        "lshoulder": "L", "rshoulder": "R", "ltrigger": "ZL", "rtrigger": "ZR",
-    },
-}
-# Pads that hide features in the mode they start in: how to get them.
-MODE_HINTS = {
-    (0x2DC8, 0x310B): "X-input mode: no gyro or back buttons. On the 2.4 GHz dongle, "
-                      "turn the pad off, then hold B and press Home.",
-}
-
-
-def button_label(button, vid=None, pid=None):
-    """The name a person knows a button by: the printed one if we know the pad."""
-    return PAD_NAMES.get((vid, pid), {}).get(button) or BUTTON_LABELS.get(button, button)
-
-
 # Positional defaults: the bottom face button is Cross whatever is printed on it.
 # -/select sits where the DualSense touchpad is; record/share is Create.
 DEFAULT_MAP = {
@@ -105,10 +57,6 @@ DEFAULT_MAP = {
     "back": "touchpad", "start": "options", "guide": "ps",
     "touchpad": "touchpad", "misc1": "create", "misc2": "mute",
 }
-# Pads whose record button never reaches the PC get Create on a spare button.
-_CREATE_ON_L4 = {"lpaddle1": "create"}
-PAD_DEFAULTS = {(0x2DC8, 0x6012): _CREATE_ON_L4, (0x2DC8, 0x6011): _CREATE_ON_L4}
-
 # Back paddles become real paddles on an Edge; a plain DualSense has none.
 EDGE_DEFAULT_MAP = {"lpaddle1": "lpaddle", "rpaddle1": "rpaddle",
                     "lpaddle2": "fn1", "rpaddle2": "fn2"}
@@ -128,11 +76,8 @@ class Profile:
         return self.target == "edge"
 
     def default_for(self, button):
-        if button in self.defaults:
-            return self.defaults[button]
-        if self.edge and button in EDGE_DEFAULT_MAP:
-            return EDGE_DEFAULT_MAP[button]
-        return DEFAULT_MAP.get(button, "none")
+        defaults = {**DEFAULT_MAP, **(EDGE_DEFAULT_MAP if self.edge else {}), **self.defaults}
+        return defaults.get(button, "none")
 
     def target_for(self, button):
         """Effective DualSense control for a pad button; Edge-only controls
@@ -152,9 +97,7 @@ class Profile:
             self.map[button] = target
 
     def to_dict(self):
-        return {"target": self.target, "gyro": self.gyro, "deadzone": self.deadzone,
-                "trigger_threshold": self.trigger_threshold, "map": dict(self.map),
-                "defaults": dict(self.defaults)}
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, d, warn=lambda msg: None):
@@ -205,7 +148,7 @@ class Config:
 
     def profile(self, vid, pid):
         p = (self.pads.get(pad_key(vid, pid)) or Profile()).copy()
-        p.defaults = dict(PAD_DEFAULTS.get((vid, pid), {}))
+        p.defaults = dict(pads.DEFAULTS.get((vid, pid), {}))
         return p
 
     def want(self):
@@ -244,27 +187,20 @@ def load(path=CONFIG_PATH, warn=lambda msg: None):
     return cfg
 
 
-def _toml_value(v):
-    if isinstance(v, bool):
-        return "true" if v else "false"
-    if isinstance(v, float):
-        return f"{v:g}" if "." in f"{v:g}" or "e" in f"{v:g}" else f"{v:g}.0"
-    return '"' + str(v).replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
 def dumps(cfg):
+    """The settings as TOML. Python can only read it, but JSON writes strings,
+    numbers and booleans the same way."""
     out = ["# ns2ds5 configuration -- written by `ns2ds5 config`, safe to edit by hand.",
            "# Pad buttons are SDL's positional names; see README for the list.", "",
-           f"device = {_toml_value(cfg.device)}"]
+           f"device = {json.dumps(cfg.device)}"]
     for key in sorted(cfg.pads):
         p = cfg.pads[key]
         out += ["", f'[pads."{key}"]']
         for name in ("target", "gyro", "deadzone", "trigger_threshold"):
-            out.append(f"{name} = {_toml_value(getattr(p, name))}")
+            out.append(f"{name} = {json.dumps(getattr(p, name))}")
         if p.map:
             out += ["", f'[pads."{key}".map]']
-            out += [f"{b} = {_toml_value(t)}" for b, t in sorted(p.map.items(),
-                                                                  key=lambda kv: INPUTS.index(kv[0]))]
+            out += [f"{b} = {json.dumps(p.map[b])}" for b in INPUTS if b in p.map]
     return "\n".join(out) + "\n"
 
 

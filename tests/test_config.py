@@ -6,7 +6,7 @@ import tempfile
 import threading
 import unittest
 
-from ns2ds5 import config, control
+from ns2ds5 import config, control, tool, tui
 from ns2ds5 import dualsense as ds
 from ns2ds5.config import Profile
 from ns2ds5.state import PadState
@@ -252,12 +252,10 @@ class FakeRelay:
 
 class ToolModel(unittest.TestCase):
     def setUp(self):
-        from ns2ds5 import tui
-        self.tui = tui
         self.dir = tempfile.TemporaryDirectory()
         self.cfg_path = os.path.join(self.dir.name, "config.toml")
         self.relay = FakeRelay(self.cfg_path)
-        self.m = tui.Model(self.relay)
+        self.m = tool.Model(self.relay)
 
     def tearDown(self):
         self.dir.cleanup()
@@ -327,7 +325,7 @@ class ToolModel(unittest.TestCase):
             self.assertTrue(m.rumbling)
             m.key("4")
             self.assertFalse(m.rumbling)
-            self.assertEqual(node.read(), self.tui.rumble_report(0, 0))
+            self.assertEqual(node.read(), ds.rumble_report(0, 0))
 
     def test_learning_works_with_a_trigger(self):
         m = self.m
@@ -356,7 +354,7 @@ class ToolModel(unittest.TestCase):
 
     def test_every_input_has_a_row(self):
         from ns2ds5.state import INPUTS
-        self.assertEqual(sorted(self.tui.ROW_ORDER), sorted(INPUTS))
+        self.assertEqual(sorted(tool.ROW_ORDER), sorted(INPUTS))
 
     def test_edge_controls_are_offered_only_on_an_edge(self):
         m = self.m
@@ -383,14 +381,14 @@ class ToolModel(unittest.TestCase):
     def test_the_keys_fit_the_smallest_window(self):
         for tab in range(4):
             self.m.tab = tab
-            keys = self.tui.Screen.footer(self.m)
+            keys = tui.Screen.footer(self.m)
             self.assertLess(len(keys), 72)
             self.assertIn("S: save", keys)
             self.assertIn("Q: quit", keys)
 
     def test_decode_output_round_trip(self):
         p = ds.Packer(profile=Profile(map={"west": "triangle"}))
-        out = self.tui.decode_output(p.pack(PadState(buttons={"west", "up"}, lt=1.0)))
+        out = ds.unpack(p.pack(PadState(buttons={"west", "up"}, lt=1.0)))
         self.assertIn("triangle", out["controls"])
         self.assertIn("up", out["controls"])
         self.assertIn("l2", out["controls"])

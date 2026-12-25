@@ -138,8 +138,27 @@ Create. The 8BitDo Ultimate 2 hides its record button, so there L4 is Create.
 python3 -m unittest discover -s tests -t .
 ```
 
-`ns2ds5/state.py` is the seam: sources fill a controller-neutral `PadState`,
-targets read it; `config.py` holds the profile that maps one to the other. A
-new input kind is a new source; a new output kind (DS4, Edge variants) is a
-new target. `control.py` is the relay's socket that `ns2ds5 config` (`tui.py`)
-drives -- one JSON object per line.
+To understand the relay, start with `bridge.py`; it is the loop that uses the
+rest. The other two groups can be read on their own.
+
+| The relay | |
+|---|---|
+| `bridge.py` | the loop: pad to game, rumble back, when to leave |
+| `source.py`, `sdl.py` | the physical pad, read through SDL |
+| `state.py` | what a pad is doing, independent of its make |
+| `pacer.py` | evens out the pace; keeps short d-pad taps visible |
+| `config.py`, `pads.py` | the mapping and its file; what we know about particular pads |
+| `dualsense.py` | the DualSense's identity and reports |
+| `uhid.py`, `hidraw.py` | the virtual device, and finding it in the system |
+| `quiet.py` | keeps the real pad from being seen twice |
+
+| `ns2ds5 config` | |
+|---|---|
+| `tool.py`, `tui.py` | what it does; how it looks |
+| `control.py`, `remote.py` | the socket to the relay; what can be asked there |
+
+| Commands | |
+|---|---|
+| `cli.py` | the command line |
+| `wrap.py` | `ns2ds5 wrap` |
+| `diagnose.py` | `check`, `selftest`, `monitor`, `rumble` |

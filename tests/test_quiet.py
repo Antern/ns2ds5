@@ -15,7 +15,7 @@ class QuietTest(unittest.TestCase):
             self.assertEqual(event_nodes("/dev/hidraw1", sysfs), [])
             # SDL reads these itself; a grab would shut it out
             self.assertEqual(event_nodes("/dev/input/event27", sysfs), [])
-            self.assertEqual(event_nodes(None, sysfs), [])
+            self.assertEqual(event_nodes("", sysfs), [])
 
 
 if __name__ == "__main__":

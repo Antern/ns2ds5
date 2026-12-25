@@ -1,109 +1,41 @@
 # SPDX-License-Identifier: MIT
 # Adapted from flydigi-apex4-linux (MIT, Copyright (c) 2026 Jackwmtr /
 # Mikalai Kaliaha) -- see NOTICE.
-"""Minimal /dev/uhid binding: a kernel-side HID device driven from userspace.
+"""A virtual HID device: the kernel's /dev/uhid.
 
 uhid rather than uinput because a uhid device speaks real HID: it gets a hidraw
 node, which is what Proton hands to a game as a genuine controller, and games
 can send it output reports (rumble, lightbar, trigger effects) that come back
 to us here.
 
-Reference: include/uapi/linux/uhid.h. Every event is a u32 type followed by a
-union; writes always send the full union size.
+We and the kernel exchange events: a u32 type, then the packed fields of that
+event (include/uapi/linux/uhid.h). Reads return the largest event's size
+whatever the type; writes may stop after the last field that matters.
 """
-import ctypes
 import errno
 import os
 import select
+import struct
 
-UHID_PATH = "/dev/uhid"
+PATH = "/dev/uhid"
+BUS_USB = 3
+DATA_MAX = 4096
+EVENT_SIZE = 4376
 
-UHID_DESTROY = 1
-UHID_START = 2
-UHID_STOP = 3
-UHID_OPEN = 4
-UHID_CLOSE = 5
-UHID_OUTPUT = 6
-UHID_GET_REPORT = 9
-UHID_GET_REPORT_REPLY = 10
-UHID_CREATE2 = 11
-UHID_INPUT2 = 12
-UHID_SET_REPORT = 13
-UHID_SET_REPORT_REPLY = 14
+# To the kernel. Report data follows the last field.
+CREATE2 = struct.Struct("<I 128s 64s 64s HHIIII")   # name phys uniq size bus vendor product version country
+DESTROY = struct.Struct("<I")
+INPUT2 = struct.Struct("<I H")                      # size
+GET_REPORT_REPLY = struct.Struct("<I IHH")          # request, error, size
+SET_REPORT_REPLY = struct.Struct("<I IH")           # request, error
+# From the kernel. An output event has its data first, then size and kind.
+OUTPUT = struct.Struct(f"<4x {DATA_MAX}s HB")
+GET_REPORT = struct.Struct("<4x IBB")               # request, report number, kind
+SET_REPORT = struct.Struct(f"<4x IBBH {DATA_MAX}s")  # request, report number, kind, size, data
 
-BUS_USB = 0x03
-
-RTYPE_FEATURE = 0
-RTYPE_OUTPUT = 1
-RTYPE_INPUT = 2
-
-_DATA_MAX = 4096
-
-
-class _Create2(ctypes.Structure):
-    _pack_ = 1
-    _layout_ = "ms"         # what _pack_ always meant; Python 3.19 wants it said
-    _fields_ = [("name", ctypes.c_char * 128), ("phys", ctypes.c_char * 64),
-                ("uniq", ctypes.c_char * 64), ("rd_size", ctypes.c_uint16),
-                ("bus", ctypes.c_uint16), ("vendor", ctypes.c_uint32),
-                ("product", ctypes.c_uint32), ("version", ctypes.c_uint32),
-                ("country", ctypes.c_uint32), ("rd_data", ctypes.c_uint8 * _DATA_MAX)]
-
-
-class _Input2(ctypes.Structure):
-    _pack_ = 1
-    _layout_ = "ms"
-    _fields_ = [("size", ctypes.c_uint16), ("data", ctypes.c_uint8 * _DATA_MAX)]
-
-
-class _Output(ctypes.Structure):
-    _pack_ = 1
-    _layout_ = "ms"
-    _fields_ = [("data", ctypes.c_uint8 * _DATA_MAX), ("size", ctypes.c_uint16),
-                ("rtype", ctypes.c_uint8)]
-
-
-class _GetReport(ctypes.Structure):
-    _pack_ = 1
-    _layout_ = "ms"
-    _fields_ = [("id", ctypes.c_uint32), ("rnum", ctypes.c_uint8), ("rtype", ctypes.c_uint8)]
-
-
-class _GetReportReply(ctypes.Structure):
-    _pack_ = 1
-    _layout_ = "ms"
-    _fields_ = [("id", ctypes.c_uint32), ("err", ctypes.c_uint16),
-                ("size", ctypes.c_uint16), ("data", ctypes.c_uint8 * _DATA_MAX)]
-
-
-class _SetReport(ctypes.Structure):
-    _pack_ = 1
-    _layout_ = "ms"
-    _fields_ = [("id", ctypes.c_uint32), ("rnum", ctypes.c_uint8), ("rtype", ctypes.c_uint8),
-                ("size", ctypes.c_uint16), ("data", ctypes.c_uint8 * _DATA_MAX)]
-
-
-class _SetReportReply(ctypes.Structure):
-    _pack_ = 1
-    _layout_ = "ms"
-    _fields_ = [("id", ctypes.c_uint32), ("err", ctypes.c_uint16)]
-
-
-class _Union(ctypes.Union):
-    _pack_ = 1
-    _layout_ = "ms"
-    _fields_ = [("create2", _Create2), ("input2", _Input2), ("output", _Output),
-                ("get_report", _GetReport), ("get_report_reply", _GetReportReply),
-                ("set_report", _SetReport), ("set_report_reply", _SetReportReply)]
-
-
-class _Event(ctypes.Structure):
-    _pack_ = 1
-    _layout_ = "ms"
-    _fields_ = [("type", ctypes.c_uint32), ("u", _Union)]
-
-
-EVENT_SIZE = ctypes.sizeof(_Event)
+T_DESTROY, T_OUTPUT, T_GET_REPORT, T_GET_REPORT_REPLY = 1, 6, 9, 10
+T_CREATE2, T_INPUT2, T_SET_REPORT, T_SET_REPORT_REPLY = 11, 12, 13, 14
+KIND_FEATURE, KIND_OUTPUT = 0, 1
 
 
 class UHIDError(Exception):
@@ -115,96 +47,61 @@ class Device:
     by report number; the values must already include the report id byte."""
 
     def __init__(self, *, name, vendor, product, descriptor, features,
-                 phys="", uniq="", bus=BUS_USB, version=0x100, before_first_feature=None):
-        self.features = dict(features)
+                 phys="", uniq="", before_first_feature=None):
+        self.uniq = uniq
+        self.features = features
         self.unknown = set()     # feature reports asked for that we do not have
-        # Called once, before the first feature report is answered. The driver
-        # probing us creates the hidraw node first and the evdev nodes only
-        # after its feature reads succeed, so holding the first reply orders
-        # what userspace sees -- see hidraw.wait_ready().
-        self._gate = before_first_feature
-        self.started = False
-        self.opened = False
+        # The driver probing us creates the hidraw node first and the evdev
+        # nodes only after its feature reads succeed, so holding the first reply
+        # orders what userspace sees -- see hidraw.wait_ready().
+        self.before_first_feature = before_first_feature
         try:
-            self.fd = os.open(UHID_PATH, os.O_RDWR | os.O_CLOEXEC)
-        except FileNotFoundError as exc:
-            raise UHIDError(f"{UHID_PATH} missing: the uhid module is not loaded") from exc
-        except PermissionError as exc:
-            raise UHIDError(f"{UHID_PATH} is not writable: run sudo ./install.sh "
-                            "(see README)") from exc
-        ev = _Event(type=UHID_CREATE2)
-        c = ev.u.create2
-        c.name, c.phys, c.uniq = name.encode()[:127], phys.encode()[:63], uniq.encode()[:63]
-        c.rd_size, c.bus, c.vendor, c.product, c.version = len(descriptor), bus, vendor, product, version
-        ctypes.memmove(c.rd_data, bytes(descriptor), len(descriptor))
-        self._write(ev)
-
-    def fileno(self):
-        return self.fd
-
-    def _write(self, ev):
-        n = os.write(self.fd, bytes(memoryview(ev).cast("B")))
-        if n != EVENT_SIZE:
-            raise UHIDError(f"short write to {UHID_PATH} ({n}/{EVENT_SIZE})")
+            self.fd = os.open(PATH, os.O_RDWR | os.O_CLOEXEC)
+        except FileNotFoundError as e:
+            raise UHIDError(f"{PATH} missing: the uhid module is not loaded") from e
+        except PermissionError as e:
+            raise UHIDError(f"{PATH} is not writable: run sudo ./install.sh (see README)") from e
+        os.write(self.fd, CREATE2.pack(
+            T_CREATE2, name.encode()[:127], phys.encode()[:63], uniq.encode()[:63],
+            len(descriptor), BUS_USB, vendor, product, 0x100, 0) + descriptor)
 
     def send_input(self, report):
-        ev = _Event(type=UHID_INPUT2)
-        ev.u.input2.size = len(report)
-        ctypes.memmove(ev.u.input2.data, bytes(report), len(report))
-        self._write(ev)
+        os.write(self.fd, INPUT2.pack(T_INPUT2, len(report)) + report)
 
     def poll(self):
-        """Handle everything queued without blocking. Yields (rtype, data) for
-        output and set-feature reports; answers get-feature itself, because a
-        driver probing the device (hid-playstation reads calibration, pairing
-        and firmware info) detaches when a request goes unanswered."""
+        """Handle everything queued, without blocking. Yields the output reports
+        that were sent to the device."""
         while select.select([self.fd], [], [], 0)[0]:
-            raw = os.read(self.fd, EVENT_SIZE)
-            if not raw:
-                return
-            ev = _Event()
-            ctypes.memmove(ctypes.byref(ev), raw, min(len(raw), EVENT_SIZE))
-            t = ev.type
-            if t == UHID_START:
-                self.started = True
-            elif t == UHID_STOP:
-                self.started = False
-            elif t == UHID_OPEN:
-                self.opened = True
-            elif t == UHID_CLOSE:
-                self.opened = False
-            elif t == UHID_OUTPUT:
-                o = ev.u.output
-                yield o.rtype, bytes(o.data[:min(o.size, _DATA_MAX)])
-            elif t == UHID_GET_REPORT:
-                if self._gate:
-                    gate, self._gate = self._gate, None
-                    gate()
-                g = ev.u.get_report
-                payload = self.features.get(g.rnum) if g.rtype == RTYPE_FEATURE else None
-                rep = _Event(type=UHID_GET_REPORT_REPLY)
-                r = rep.u.get_report_reply
-                r.id = g.id
-                if payload is None:
-                    self.unknown.add(g.rnum)
-                    r.err = errno.EIO
-                else:
-                    r.size = len(payload)
-                    ctypes.memmove(r.data, payload, len(payload))
-                self._write(rep)
-            elif t == UHID_SET_REPORT:
-                s = ev.u.set_report
-                rep = _Event(type=UHID_SET_REPORT_REPLY)
-                rep.u.set_report_reply.id = s.id
-                self._write(rep)
-                yield s.rtype, bytes(s.data[:min(s.size, _DATA_MAX)])
+            event = os.read(self.fd, EVENT_SIZE)
+            kind = int.from_bytes(event[:4], "little")
+            if kind == T_OUTPUT:
+                data, size, report_kind = OUTPUT.unpack_from(event)
+                if report_kind == KIND_OUTPUT:
+                    yield data[:size]
+            elif kind == T_GET_REPORT:
+                self._answer(*GET_REPORT.unpack_from(event))
+            elif kind == T_SET_REPORT:
+                request, _, report_kind, size, data = SET_REPORT.unpack_from(event)
+                os.write(self.fd, SET_REPORT_REPLY.pack(T_SET_REPORT_REPLY, request, 0))
+                if report_kind == KIND_OUTPUT:
+                    yield data[:size]
+
+    def _answer(self, request, number, report_kind):
+        """Every request needs a reply, if only an error: hid-playstation reads
+        calibration, pairing and firmware info and gives up on silence."""
+        if self.before_first_feature:
+            self.before_first_feature()
+            self.before_first_feature = None
+        data = self.features.get(number) if report_kind == KIND_FEATURE else None
+        if data is None:
+            self.unknown.add(number)
+        os.write(self.fd, GET_REPORT_REPLY.pack(
+            T_GET_REPORT_REPLY, request, errno.EIO if data is None else 0, len(data or b""))
+            + (data or b""))
 
     def destroy(self):
-        if self.fd is None:
-            return
         try:
-            self._write(_Event(type=UHID_DESTROY))
+            os.write(self.fd, DESTROY.pack(T_DESTROY))
         except OSError:
-            pass
+            pass                 # closing removes it as well
         os.close(self.fd)
-        self.fd = None

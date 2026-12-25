@@ -6,19 +6,20 @@ including the Switch 2 Pro over USB, with gyro -- and normalises them all to
 one positional layout. That is what lets this tool handle "any gamepad" without
 per-device protocol code. No build step, no headers: just libSDL3.so.0.
 """
+import collections
 import ctypes as C
 import os
+import struct
 
 INIT_GAMEPAD = 0x00002000
 INIT_SENSOR = 0x00008000
 SENSOR_ACCEL, SENSOR_GYRO = 1, 2
 
-EV_GAMEPAD_BUTTON_DOWN = 0x651     # gamepad button event: u8 button at offset 20
+EV_GAMEPAD_BUTTON_DOWN = 0x651
 EV_GAMEPAD_ADDED = 0x653
 EV_GAMEPAD_REMOVED = 0x654
 EV_GAMEPAD_UPDATE_COMPLETE = 0x65A   # one per controller report: all state applied
 
-AXIS_LEFTX, AXIS_LEFTY, AXIS_RIGHTX, AXIS_RIGHTY, AXIS_LT, AXIS_RT = range(6)
 MAX_RUMBLE_MS = 0xFFFF
 
 _CANDIDATES = ("/usr/lib64/libSDL3.so.0", "/usr/lib/libSDL3.so.0", "libSDL3.so.0")
@@ -50,13 +51,11 @@ _SIGS = {
     "SDL_GetGamepadNameForID": ([C.c_uint32], C.c_char_p),
     "SDL_GetGamepadVendorForID": ([C.c_uint32], C.c_uint16),
     "SDL_GetGamepadProductForID": ([C.c_uint32], C.c_uint16),
-    "SDL_GetGamepadTypeForID": ([C.c_uint32], C.c_int),
     "SDL_GetGamepadPathForID": ([C.c_uint32], C.c_char_p),
     "SDL_GetGamepadProperties": ([C.c_void_p], C.c_uint32),
     "SDL_GetBooleanProperty": ([C.c_uint32, C.c_char_p, C.c_bool], C.c_bool),
     "SDL_OpenGamepad": ([C.c_uint32], C.c_void_p),
     "SDL_CloseGamepad": ([C.c_void_p], None),
-    "SDL_GetGamepadID": ([C.c_void_p], C.c_uint32),
     "SDL_GetGamepadSerial": ([C.c_void_p], C.c_char_p),
     "SDL_GamepadHasSensor": ([C.c_void_p, C.c_int], C.c_bool),
     "SDL_SetGamepadSensorEnabled": ([C.c_void_p, C.c_int, C.c_bool], C.c_bool),
@@ -82,29 +81,17 @@ def version():
     return f"{v // 1000000}.{v // 1000 % 1000}.{v % 1000}"
 
 
-class Event:
-    """An SDL_Event buffer with the few fields we read. Layout (SDL3): u32
-    type, u32 reserved, u64 timestamp (ns, SDL_GetTicksNS clock), u32 which."""
-    __slots__ = ("buf",)
+Event = collections.namedtuple("Event", "type timestamp_ns which button")
+_EVENT = struct.Struct("<I4xQIB")       # the start of SDL_Event; button only in button events
+_buffer = C.create_string_buffer(128)
 
-    def __init__(self):
-        self.buf = C.create_string_buffer(128)
 
-    @property
-    def type(self):
-        return int.from_bytes(self.buf.raw[0:4], "little")
-
-    @property
-    def timestamp_ns(self):
-        return int.from_bytes(self.buf.raw[8:16], "little")
-
-    @property
-    def which(self):
-        return int.from_bytes(self.buf.raw[16:20], "little")
-
-    @property
-    def button(self):
-        return self.buf.raw[20]
+def events(timeout_ms):
+    """Sleep until something happens or the time is up, then yield all events."""
+    got = lib.SDL_WaitEventTimeout(_buffer, timeout_ms)
+    while got:
+        yield Event._make(_EVENT.unpack_from(_buffer))
+        got = lib.SDL_PollEvent(_buffer)
 
 
 def gamepads():
@@ -119,16 +106,6 @@ def gamepads():
                 for i in range(n.value)]
     finally:
         lib.SDL_free(ids)
-
-
-# SDL_GamepadType, for display.
-GAMEPAD_TYPES = {0: "unknown", 1: "generic", 2: "Xbox 360", 3: "Xbox One/Series", 4: "PS3",
-                 5: "PS4", 6: "PS5", 7: "Switch Pro", 8: "Joy-Con L", 9: "Joy-Con R",
-                 10: "Joy-Con pair", 11: "GameCube"}
-
-
-def gamepad_type(jid):
-    return GAMEPAD_TYPES.get(lib.SDL_GetGamepadTypeForID(jid), "other")
 
 
 def gamepad_path(jid):

@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: MIT
-"""The controller-neutral pad state that sources fill and targets read.
+"""What a pad is doing, independent of its make: source.py fills a PadState,
+dualsense.py turns it into a report.
 
-Sources (SDL today) and targets (DualSense today) only meet here, so adding a
-controller or an output kind touches one side only. Units are physical, not
-any device's raw format: sticks -1..1 with +y down (SDL's convention), triggers
-0..1, gyro in deg/s and accel in g, both in SDL's sensor frame -- which is also
-the DualSense's, so that target needs no axis swaps.
+Units are physical: sticks -1..1 with +y down (SDL's convention), triggers 0..1,
+gyro in deg/s and accel in g, both in SDL's sensor frame -- which is also the
+DualSense's, so no axes need swapping.
 """
 from dataclasses import dataclass, field
 
@@ -36,4 +35,3 @@ class PadState:
     gyro: tuple = (0.0, 0.0, 0.0)    # deg/s
     accel: tuple = (0.0, 1.0, 0.0)   # g; at rest, flat, +y reads +1
     timestamp_ns: int = 0            # host monotonic time of this sample
-    connected: bool = False

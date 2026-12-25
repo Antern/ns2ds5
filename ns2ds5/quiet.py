@@ -8,42 +8,37 @@ without its events until we let go or exit. A pad that SDL reads through
 /dev/input is left alone, because the grab would shut out SDL as well.
 """
 import fcntl
-import glob
 import os
+
+from . import hidraw
 
 EVIOCGRAB = 0x40044590
 
 
 def event_nodes(path, sysfs="/sys/class/hidraw"):
     """The input devices belonging to a /dev/hidrawN, or none for another path."""
-    name = os.path.basename(path or "")
-    if not name.startswith("hidraw"):
-        return []
-    return sorted("/dev/input/" + os.path.basename(p)
-                  for p in glob.glob(os.path.join(sysfs, name, "device/input/input*/event*")))
+    name = os.path.basename(path)
+    return hidraw.event_nodes(f"{sysfs}/{name}/device") if name.startswith("hidraw") else []
 
 
 class Quiet:
     def __init__(self, log=print):
         self.log = log
-        self.fds = []
+        self.grabbed = []           # open files; closing one ends its grab
 
     def hold(self, path):
+        """Silence the pad that SDL reads through path."""
         self.release()
         for node in event_nodes(path):
-            fd = None
             try:
-                fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
-                fcntl.ioctl(fd, EVIOCGRAB, 1)
-                self.fds.append(fd)
+                f = open(node, "rb", buffering=0)
+                self.grabbed.append(f)
+                fcntl.ioctl(f, EVIOCGRAB, 1)
             except OSError as e:
-                if fd is not None:
-                    os.close(fd)
                 self.log(f"cannot silence {node}: {e.strerror}; games may see the pad twice")
-        if self.fds:
-            self.log("the pad's own input device is silent while it is relayed")
+            else:
+                self.log(f"{node} is silent while the pad is relayed")
 
     def release(self):
-        for fd in self.fds:         # closing also ends the grab
-            os.close(fd)
-        self.fds = []
+        while self.grabbed:
+            self.grabbed.pop().close()
