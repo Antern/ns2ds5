@@ -38,7 +38,7 @@ class Pacer:
 
     def add(self, state, now):
         """Take a report of the pad. Returns the state to send now, or None."""
-        self.state = dataclasses.replace(state, buttons=set(state.buttons))
+        self.state = state
         self.fresh = True
         self.gyro.append(state.gyro)
         self.accel.append(state.accel)

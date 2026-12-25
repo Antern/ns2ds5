@@ -57,7 +57,6 @@ _SIGS = {
     "SDL_OpenGamepad": ([C.c_uint32], C.c_void_p),
     "SDL_CloseGamepad": ([C.c_void_p], None),
     "SDL_GetGamepadSerial": ([C.c_void_p], C.c_char_p),
-    "SDL_GamepadHasSensor": ([C.c_void_p, C.c_int], C.c_bool),
     "SDL_SetGamepadSensorEnabled": ([C.c_void_p, C.c_int, C.c_bool], C.c_bool),
     "SDL_GetGamepadSensorData": ([C.c_void_p, C.c_int, C.POINTER(C.c_float), C.c_int], C.c_bool),
     "SDL_GamepadHasButton": ([C.c_void_p, C.c_int], C.c_bool),

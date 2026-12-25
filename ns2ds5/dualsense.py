@@ -143,6 +143,8 @@ BITS = {
 HAT = {(0, -1): 0, (1, -1): 1, (1, 0): 2, (1, 1): 3,
        (0, 1): 4, (-1, 1): 5, (-1, 0): 6, (-1, -1): 7}
 HAT_NEUTRAL = 8
+HAT_CONTROLS = (("up",), ("up", "right"), ("right",), ("down", "right"),
+                ("down",), ("down", "left"), ("left",), ("up", "left"))
 
 TRIGGER_AS_BUTTON = 0.5      # a trigger mapped to a button presses it from half way
 
@@ -227,9 +229,9 @@ def unpack(report):
         return None
     _, lx, ly, rx, ry, l2, r2, _, _, *motion, _ = _INPUT.unpack_from(report)
     controls = [c for c, (byte, mask) in BITS.items() if report[byte] & mask]
-    for (x, y), number in HAT.items():
-        if report[8] & 0x0F == number:
-            controls += ["up"] * (y < 0) + ["down"] * (y > 0) + ["left"] * (x < 0) + ["right"] * (x > 0)
+    hat = report[8] & 0x0F
+    if hat < HAT_NEUTRAL:
+        controls += HAT_CONTROLS[hat]
     return {
         "controls": controls,
         "axes": [(v - 127.5) / 127.5 for v in (lx, ly, rx, ry)] + [l2 / 255, r2 / 255],

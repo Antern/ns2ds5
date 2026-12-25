@@ -11,7 +11,7 @@ Events:   "state"  what the pad does, about 30 times a second   (to who watches)
 """
 import time
 
-from . import __version__, config, control, hidraw, sdl
+from . import config, control, hidraw, sdl
 from .control import Refused
 from .source import eligible
 from .state import BUTTONS
@@ -65,6 +65,52 @@ class Remote:
         return command(client, req)
 
     def cmd_status(self, client, req):
+        return self._status()
+
+    def cmd_pads(self, client, req):
+        return {"pads": self._pads()}
+
+    def cmd_select(self, client, req):
+        """Relay another pad."""
+        pad = next((p for p in self._pads() if p["id"] == req["id"]), None)
+        if not pad:
+            raise Refused("no such pad")
+        if pad["self"]:
+            raise Refused("that is ns2ds5's own virtual pad")
+        if not pad["active"]:
+            self._close_other(pad["id"])
+            switched = self.bridge.switch_pad(pad["id"])
+            self._open_others()              # the previous pad is one of them now
+            if not switched:
+                raise Refused(f"cannot open {pad['name']}; another program may hold it")
+        return self._status()
+
+    def cmd_watch(self, client, req):
+        """Send this client events from now on."""
+        client.watch = bool(req.get("on", True))
+        client.identify = bool(req.get("identify", False))
+        self._open_others()
+
+    def cmd_apply(self, client, req):
+        """Use a profile without saving it."""
+        if not self.bridge.src.pad:
+            raise Refused("no pad")
+        return self._use(config.Profile.from_dict(req["profile"], warn=self.bridge.log))
+
+    def cmd_reload(self, client, req):
+        """Read the settings file again."""
+        b = self.bridge
+        b.cfg = config.load(b.cfg.path, warn=b.log)
+        b.log("config reloaded")
+        if not b.src.pad:
+            return {**self._status(), "recreated": False}
+        return self._use(b.cfg.profile(*b.src.info[:2]))
+
+    def _use(self, profile):
+        recreated = self.bridge.use_profile(profile)
+        return {**self._status(), "recreated": recreated}
+
+    def _status(self):
         b = self.bridge
         source = None
         if b.src.pad:
@@ -72,75 +118,31 @@ class Remote:
             source = {"id": b.src.id, "vid": vid, "pid": pid, "name": name,
                       "key": config.pad_key(vid, pid), **b.src.caps}
         return {
-            "version": __version__,
             "source": source,
-            "target": b.profile.target,
-            "forced_edge": b.force_edge,
             "hidraw": hidraw.node(hidraw.find(f"HID_UNIQ={b.dev.uniq}")) if b.dev else None,
             "profile": b.profile.to_dict(),
+            "forced_edge": b.force_edge,
             "device": b.cfg.device,
             "config": b.cfg.path,
         }
 
-    def cmd_pads(self, client, req):
+    def _pads(self):
+        """Every gamepad SDL sees, our own virtual one included."""
         own = self._own_nodes()
         pads = []
         for jid, vid, pid, name in sdl.gamepads():
-            path = sdl.gamepad_path(jid)
-            pads.append({"id": jid, "vid": vid, "pid": pid, "name": name, "path": path,
-                         "active": jid == self.bridge.src.id, "self": path in own,
-                         "eligible": eligible(vid, pid) and path not in own})
-        return {"pads": pads}
-
-    def cmd_select(self, client, req):
-        pad = next((p for p in self.cmd_pads(client, req)["pads"] if p["id"] == req["id"]), None)
-        if not pad:
-            raise Refused("no such pad")
-        if pad["self"]:
-            raise Refused("that is ns2ds5's own virtual pad")
-        if not pad["active"]:
-            self._close_other(pad["id"])
-            if not self.bridge.switch_pad(pad["id"]):
-                raise Refused(f"cannot open {pad['name']}; another program may hold it")
-        return self.cmd_status(client, req)
-
-    def cmd_watch(self, client, req):
-        client.watch = bool(req.get("on", True))
-        client.identify = bool(req.get("identify", False))
-        self._open_others()
-
-    def cmd_apply(self, client, req):
-        """Use a profile without saving it."""
-        self._need_pad()
-        profile = config.Profile.from_dict(req["profile"], warn=self.bridge.log)
-        return self._apply(client, req, profile)
-
-    def cmd_reload(self, client, req):
-        """Read the settings file again."""
-        b = self.bridge
-        b.cfg = config.load(b.cfg.path, warn=b.log)
-        b.log("config reloaded")
-        profile = b.cfg.profile(*b.src.info[:2]) if b.src.pad else None
-        return self._apply(client, req, profile)
-
-    def cmd_rumble(self, client, req):
-        self._need_pad()
-        self.bridge.src.rumble(int(req.get("strong", 0)), int(req.get("weak", 0)))
-
-    def _apply(self, client, req, profile):
-        recreated = bool(profile) and self.bridge.use_profile(profile)
-        return {**self.cmd_status(client, req), "recreated": recreated}
-
-    def _need_pad(self):
-        if not self.bridge.src.pad:
-            raise Refused("no pad")
+            ours = sdl.gamepad_path(jid) in own
+            pads.append({"id": jid, "vid": vid, "pid": pid, "name": name, "self": ours,
+                         "active": jid == self.bridge.src.id,
+                         "eligible": eligible(vid, pid) and not ours})
+        return pads
 
     # -- events ---------------------------------------------------------------
 
     def _state(self):
         s = self.bridge.state
         return {
-            "ev": "state", "connected": bool(self.bridge.src.pad),
+            "ev": "state",
             "buttons": sorted(s.buttons, key=BUTTONS.index),
             "axes": [round(v, 3) for v in (s.lx, s.ly, s.rx, s.ry, s.lt, s.rt)],
             "gyro": [round(v, 1) for v in s.gyro], "accel": [round(v, 3) for v in s.accel],

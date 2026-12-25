@@ -85,7 +85,8 @@ def selftest(edge=False):
         return 1
     report = Report()
     try:
-        _serve(dev, 1.5)                         # let the driver probe it
+        _serve(dev, 5, until=lambda: took)       # the driver starts to probe it
+        _serve(dev, 1)                           # and creates the other nodes
         _check_device(report, hidraw.find(f"HID_UNIQ={dev.uniq}"), took)
         _check_round_trip(report, dev, edge)
     finally:
@@ -94,10 +95,10 @@ def selftest(edge=False):
     return 1 if report.failed else 0
 
 
-def _serve(dev, seconds):
+def _serve(dev, seconds, until=lambda: False):
     """Answer the kernel's requests for a while."""
     end = time.monotonic() + seconds
-    while time.monotonic() < end:
+    while time.monotonic() < end and not until():
         for _ in dev.poll():
             pass
         time.sleep(0.01)

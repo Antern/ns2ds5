@@ -5,7 +5,6 @@ tui.py draws it; nothing here needs a terminal, so tests can press the keys.
 Changes are sent to the relay at once, so a running game follows them, and are
 kept only when saved.
 """
-import curses
 import time
 
 from . import config, dualsense, pads
@@ -26,14 +25,6 @@ SETTING_ROWS = ("target", "gyro", "deadzone", "trigger_threshold", "device")
 HIGHEST = {"deadzone": 0.5, "trigger_threshold": 1.0}
 RUMBLE_KEYS = {"h": (255, 0), "w": (0, 255), "b": (255, 255), "0": (0, 0), " ": (0, 0)}
 
-# Keys with more than one spelling. Letters work in both cases.
-KEYS = {
-    curses.KEY_UP: "up", "k": "up", curses.KEY_DOWN: "down", "j": "down",
-    curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right",
-    curses.KEY_PPAGE: "page up", curses.KEY_NPAGE: "page down",
-    curses.KEY_BTAB: "back tab", "\n": "enter", curses.KEY_ENTER: "enter", "\x1b": "esc",
-    curses.KEY_DC: "d", curses.KEY_BACKSPACE: "d", "\x7f": "d",
-}
 STEPS = {"up": -1, "down": 1, "page up": -10, "page down": 10}
 
 
@@ -74,6 +65,8 @@ class Model:
     def _load_saved(self):
         cfg = config.load(self.status["config"])
         self.saved = cfg.profile(*self.pad) if self.source else Profile()
+        if self.status["forced_edge"]:
+            self.saved.target = "edge"       # not the user's change
         self.saved_device = cfg.device
 
     def refresh_pads(self):
@@ -86,13 +79,16 @@ class Model:
     def handle_event(self, ev):
         if ev["ev"] == "state":
             self.src = ev
-            for trigger in self.pressed[len(ev["buttons"]):]:
+            for trigger in self.pulled:
                 self._learned(trigger)
         elif ev["ev"] == "press":
             self.flash[ev["id"]] = (time.monotonic(), ev["button"])
             if self.source and ev["id"] == self.source["id"]:
                 self._learned(ev["button"])
         elif ev["ev"] == "pads":
+            # Maybe the relayed pad came or went, or the virtual one was replaced.
+            self._adopt(self.conn.request("status"))
+            self._load_saved()
             self.refresh_pads()
 
     # -- what the screen shows --------------------------------------------------
@@ -123,9 +119,12 @@ class Model:
 
     @property
     def pressed(self):
-        """What is held on the pad now: buttons, then pulled triggers."""
-        return self.src["buttons"] + [
-            b for b, v in zip(TRIGGERS, self.src["axes"][4:]) if v > TRIGGER_PULLED]
+        """What is held on the pad now."""
+        return self.src["buttons"] + self.pulled
+
+    @property
+    def pulled(self):
+        return [b for b, v in zip(TRIGGERS, self.src["axes"][4:]) if v > TRIGGER_PULLED]
 
     def label(self, button):
         return pads.button_label(button, self.pad)
@@ -192,11 +191,25 @@ class Model:
 
     def save(self):
         cfg = config.load(self.status["config"])
+        if cfg.broken:
+            self.msg = f"not saved: fix or remove {cfg.path} first, it cannot be read"
+            return
         if self.source:
-            cfg.pads[self.source["key"]] = self.profile
+            profile = self.profile.copy()
+            if self.status["forced_edge"]:
+                profile.target = cfg.profile(*self.pad).target
+            cfg.pads[self.source["key"]] = profile
         cfg.device = self.device
-        config.save(cfg)
-        self._adopt(self.conn.request("reload"))
+        try:
+            config.save(cfg)
+        except OSError as e:
+            self.msg = f"not saved: {e}"
+            return
+        reply = self.conn.request("reload")
+        if not reply["ok"]:
+            self.msg = f"saved, but the relay refused: {reply['error']}"
+            return
+        self._adopt(reply)
         self._load_saved()
         self.msg = f"saved to {cfg.path}"
 
@@ -233,22 +246,23 @@ class Model:
             self.rumble(0, 0)
             self.rumbling = False      # also when the pad is gone: nothing to stop
 
-    def change_setting(self, name, step):
-        """step: -1 or 1 for the arrow keys, 0 for Enter."""
+    def adjust(self, name, step):
+        """Change a setting that is a number."""
         profile = self.profile.copy()
-        if name in HIGHEST:
-            value = getattr(profile, name) + 0.01 * (step or 1)
-            setattr(profile, name, round(max(0.0, min(HIGHEST[name], value)), 2))
-            self._apply(profile)
-        elif step:
-            pass                       # the others only take Enter
-        elif name == "gyro":
+        value = getattr(profile, name) + 0.01 * step
+        setattr(profile, name, round(max(0.0, min(HIGHEST[name], value)), 2))
+        self._apply(profile)
+
+    def toggle(self, name):
+        """Change a setting that has two values."""
+        profile = self.profile.copy()
+        if name == "gyro":
             profile.gyro = not profile.gyro
             self._apply(profile)
         elif name == "device":
             self.device = self.source["key"] if self.device == "auto" and self.source else "auto"
             self.msg = f"preferred pad: {self.device} (saved with S)"
-        elif self.status.get("forced_edge"):
+        elif self.status["forced_edge"]:
             self.msg = "the relay was started with --edge"
         else:
             profile.target = "dualsense" if profile.edge else "edge"
@@ -267,9 +281,7 @@ class Model:
     # -- keys -------------------------------------------------------------------
 
     def key(self, k):
-        """One key press, as curses gives it: a character, or a number for others."""
-        k = k.lower() if isinstance(k, str) else k
-        k = KEYS.get(k, k)
+        """One key press: a lower-case character, or a name such as "enter"."""
         self.msg = ""                  # it was about the previous key
         if self.confirm:
             (_, yes), self.confirm = self.confirm, None
@@ -328,9 +340,11 @@ class Model:
 
     def _key_settings(self, k):
         self._move(k, len(SETTING_ROWS))
-        if k in ("enter", "left", "right"):
-            self.change_setting(SETTING_ROWS[self.cursor[SETTINGS]],
-                                {"enter": 0, "left": -1, "right": 1}[k])
+        name = SETTING_ROWS[self.cursor[SETTINGS]]
+        if name in HIGHEST and k in ("enter", "left", "right"):
+            self.adjust(name, -1 if k == "left" else 1)
+        elif k == "enter":
+            self.toggle(name)
 
     def _move(self, k, rows):
         """Up and down wrap around, pages stop at the ends."""

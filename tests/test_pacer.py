@@ -48,13 +48,6 @@ class PacerTest(unittest.TestCase):
         self.assertIsNone(p.due(0.02))
         self.assertEqual(p.wait_ms(0.02, 4), 4)
 
-    def test_later_changes_do_not_alter_a_waiting_state(self):
-        p, s = Pacer(), PadState(buttons={"south"})
-        p.add(s, 0.0)
-        p.add(s, 0.001)
-        s.buttons.clear()
-        self.assertEqual(p.due(0.01).buttons, {"south"})
-
     def dpad(self, script, step=0.001, only_changes=False):
         """script: (ms, buttons) changes. Returns the (ms, d-pad) changes sent."""
         p, out, now, last = Pacer(), [], set(), None

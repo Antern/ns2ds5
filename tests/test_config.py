@@ -87,6 +87,14 @@ class File(unittest.TestCase):
             self.assertEqual(config.load(bad, warn=warnings.append).pads, {})
             self.assertTrue(warnings)
 
+    def test_wrong_types_are_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.toml")
+            for text in ("pads = 3", '[pads."057e:2069"]\nmap = 3'):
+                with open(path, "w") as f:
+                    f.write(text)
+                self.assertEqual(config.load(path).profile(0x057E, 0x2069).map, {})
+
     def test_hand_written_keys_are_normalised(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "c.toml")
@@ -230,7 +238,7 @@ class FakeRelay:
         return {"ok": True, "source": {"id": 7, "vid": 0x057E, "pid": 0x2069, "name": "Pad",
                                        "key": "057e:2069", "rumble": True},
                 "target": "edge" if self.profile["target"] == "edge" else "dualsense",
-                "hidraw": None, "profile": self.profile, "device": "auto", "config": self.cfg_path}
+                "hidraw": None, "forced_edge": False, "profile": self.profile, "device": "auto", "config": self.cfg_path}
 
     def request(self, cmd, **kw):
         self.requests.append((cmd, kw))
@@ -268,7 +276,7 @@ class ToolModel(unittest.TestCase):
         m.handle_event({"ev": "press", "id": 7, "button": "lpaddle1"})
         self.assertEqual(m.picker["button"], "lpaddle1")
         m.picker["index"] = config.TARGETS.index("l3")
-        m.key("\n")
+        m.key("enter")
         self.assertEqual(self.relay.profile["map"], {"lpaddle1": "l3"})
         self.assertTrue(m.dirty)
         m.key("s")
@@ -283,14 +291,39 @@ class ToolModel(unittest.TestCase):
         self.assertTrue(m.learning)
         self.assertIsNone(m.picker)
 
+    def test_a_file_that_cannot_be_read_is_not_overwritten(self):
+        for bad in (b"device = ", b"\xff\xfe"):
+            with open(self.cfg_path, "wb") as f:
+                f.write(bad)
+            self.m.key("s")
+            self.assertIn("not saved", self.m.msg)
+            with open(self.cfg_path, "rb") as f:
+                self.assertEqual(f.read(), bad)
+
+    def test_saving_survives_a_relay_that_refuses(self):
+        ask = self.relay.request
+        self.relay.request = lambda cmd, **kw: (
+            {"ok": False, "error": "no"} if cmd == "reload" else ask(cmd, **kw))
+        self.m.key("s")
+        self.assertIn("refused", self.m.msg)
+
+    def test_forced_edge_is_not_a_change_and_is_not_saved(self):
+        self.relay.profile["target"] = "edge"
+        status = self.relay.status
+        self.relay.status = lambda: {**status(), "forced_edge": True}
+        m = tool.Model(self.relay)
+        self.assertFalse(m.dirty)
+        m.key("s")
+        self.assertEqual(config.load(self.cfg_path).pads["057e:2069"].target, "dualsense")
+
     def test_edge_switch_asks_first(self):
         m = self.m
         m.set_tab(3)
-        m.key("\n")                                     # first row: virtual pad type
+        m.key("enter")                                     # first row: virtual pad type
         self.assertIsNotNone(m.confirm)
         m.key("n")
         self.assertEqual(self.relay.profile["target"], "dualsense")
-        m.key("\n")
+        m.key("enter")
         m.key("y")
         self.assertEqual(self.relay.profile["target"], "edge")
         self.assertIn("re-created", m.msg)
@@ -344,11 +377,11 @@ class ToolModel(unittest.TestCase):
         m.set_tab(0)
         m.pads = m.pads + [dict(m.pads[0], id=8, active=False)]
         m.cursor[0] = 1
-        m.key("\n")
+        m.key("enter")
         self.assertIsNotNone(m.confirm)
         m.key("n")
         self.assertNotIn("select", [c for c, _ in self.relay.requests])
-        m.key("\n")
+        m.key("enter")
         m.key("y")
         self.assertIn(("select", {"id": 8}), self.relay.requests)
 
@@ -360,7 +393,7 @@ class ToolModel(unittest.TestCase):
         m = self.m
         self.assertNotIn("fn1", m.choices)
         m.open_picker("lpaddle1")                       # nothing: the last choice
-        m.key("\n")
+        m.key("enter")
         self.assertEqual(m.profile.target_for("lpaddle1"), "none")
         m.profile.target = "edge"
         self.assertIn("fn1", m.choices)

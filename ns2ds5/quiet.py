@@ -21,6 +21,16 @@ def event_nodes(path, sysfs="/sys/class/hidraw"):
     return hidraw.event_nodes(f"{sysfs}/{name}/device") if name.startswith("hidraw") else []
 
 
+def _grab(node):
+    f = open(node, "rb", buffering=0)
+    try:
+        fcntl.ioctl(f, EVIOCGRAB, 1)
+    except OSError:
+        f.close()
+        raise
+    return f
+
+
 class Quiet:
     def __init__(self, log=print):
         self.log = log
@@ -31,13 +41,10 @@ class Quiet:
         self.release()
         for node in event_nodes(path):
             try:
-                f = open(node, "rb", buffering=0)
-                self.grabbed.append(f)
-                fcntl.ioctl(f, EVIOCGRAB, 1)
+                self.grabbed.append(_grab(node))
+                self.log(f"{node} is silent while the pad is relayed")
             except OSError as e:
                 self.log(f"cannot silence {node}: {e.strerror}; games may see the pad twice")
-            else:
-                self.log(f"{node} is silent while the pad is relayed")
 
     def release(self):
         while self.grabbed:

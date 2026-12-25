@@ -30,7 +30,10 @@ def cmd_run(a):
 
     def ready(info):
         if a.ready_fd is not None:
-            os.write(a.ready_fd, config.pad_key(*info[:2]).encode())
+            try:
+                os.write(a.ready_fd, config.pad_key(*info[:2]).encode())
+            except BrokenPipeError:
+                pass                 # wrap has stopped waiting; relay anyway
             os.close(a.ready_fd)
 
     log(f"ns2ds5 {__version__}")

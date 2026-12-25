@@ -49,7 +49,8 @@ class Source:
         """Open the first eligible pad, or exactly only_id (any make: the user
         picked it). Returns whether that worked."""
         for jid, vid, pid, name in sdl.gamepads():
-            if jid != only_id if only_id is not None else not eligible(vid, pid, self.want):
+            wanted = eligible(vid, pid, self.want) if only_id is None else jid == only_id
+            if not wanted:
                 continue
             pad = sdl.lib.SDL_OpenGamepad(jid)
             if pad:

@@ -7,8 +7,8 @@
     uhid.py        the virtual DualSense that games read
     ... and rumble from the game back to the physical pad.
 
-It sleeps until SDL has something. What games send, and the config tool
-(remote.py), are looked at in between; that is rare traffic.
+It sleeps until SDL has something, but a few milliseconds at most: between two
+sleeps it looks at what games send and at the config tool (remote.py).
 
 The virtual DualSense outlives the pad: unplugging, switching pads and changing
 the mapping keep it, so a game never loses its controller. Only switching
@@ -41,7 +41,7 @@ class Bridge:
         self.exit_on_disconnect = exit_on_disconnect
         self.cfg = config.load(config_path, warn=log)
         self.src = Source(want=want or self.cfg.want(), log=log)
-        self.profile = config.Profile()
+        self.profile = config.Profile(target="edge" if edge else "dualsense")
         self.packer = dualsense.Packer()
         self.pacer = Pacer()
         self.dev = None                   # the virtual DualSense, once there was a pad
@@ -51,7 +51,7 @@ class Bridge:
         self.running = True
         self.exit_code = 0
         self.next_try = 0.0
-        self.pad_seen = self.rate_since = time.monotonic()
+        self.needed_at = self.rate_since = time.monotonic()
         self.reports = 0
         self.remote = Remote(self, control_path)
 
@@ -64,7 +64,7 @@ class Bridge:
         init()
         self.remote.listen()
         try:
-            while self.running and not self._nothing_to_do():
+            while self.running and not self._should_leave():
                 if not self.src.pad:
                     self._try_pad()
                 for ev in sdl.events(self.pacer.wait_ms(time.monotonic(), WAIT_MS)):
@@ -167,26 +167,27 @@ class Bridge:
         kind; returns True if that replaced another one."""
         if self.force_edge:
             profile.target = "edge"
-        replace = self.dev is not None and profile.edge != self.profile.edge
+        old = self.dev
+        if not old or profile.edge != self.profile.edge:
+            self.dev = self._create_device(profile.edge)     # if this fails, the old one stays
         self.profile = profile
         self.packer.set_profile(profile)
-        if replace:
-            self.log(f"target changes to {'Edge' if profile.edge else 'DualSense'}: re-creating")
-            self.dev.destroy()
-            self.dev = None
-        if not self.dev:
-            self._create_device()
-        return replace
+        if old in (None, self.dev):
+            return False
+        old.destroy()
+        self.rumble = (0, 0)                  # nobody is left to stop it
+        self.src.rumble(0, 0)
+        return True
 
-    def _create_device(self):
+    def _create_device(self, edge):
         vid, pid, _, serial = self.src.info
-        edge = self.profile.edge
-        self.dev = dualsense.create(f"{vid:04x}:{pid:04x}:{serial}:{int(edge)}",
-                                    f"ns2ds5/{vid:04x}:{pid:04x}", edge=edge, on_ready=self._log_ready)
-        self.log(f"target: virtual DualSense{' Edge' if edge else ''} {self.dev.uniq}")
+        dev = dualsense.create(f"{vid:04x}:{pid:04x}:{serial}:{int(edge)}",
+                               f"ns2ds5/{vid:04x}:{pid:04x}", edge=edge, on_ready=self._log_ready)
+        self.log(f"target: virtual DualSense{' Edge' if edge else ''} {dev.uniq}")
         if self.ready:
             self.ready(self.src.info)
             self.ready = None
+        return dev
 
     def _log_ready(self, seconds):
         self.log("hidraw node not usable in time; continuing" if seconds is None else
@@ -194,26 +195,23 @@ class Bridge:
 
     # -- as a service -------------------------------------------------------
 
-    def _nothing_to_do(self):
+    def _should_leave(self):
         """udev starts the service for any joystick-class device, so it has to
         leave by itself: when the pad is unplugged, or none turns up."""
         now = time.monotonic()
-        if self.src.pad or self.remote.clients or not self.exit_on_disconnect:
-            self.pad_seen = now
+        if self.src.pad or self.remote.clients:
+            self.needed_at = now
+        idle = now - self.needed_at
+        if not self.exit_on_disconnect or idle < (UNPLUG_GRACE if self.dev else NO_PAD_TIMEOUT):
             return False
-        gone = now - self.pad_seen
         if self.dev:
-            if gone < UNPLUG_GRACE:
-                return False
             self.log("pad unplugged, exiting")
             return True
-        if gone < NO_PAD_TIMEOUT:
-            return False
         if not any(eligible(vid, pid, self.src.want) for _, vid, pid, _ in sdl.gamepads()):
             self.log("no supported gamepad found, exiting (a pad that is plugged in but "
                      "missing here is held by another program, e.g. Steam)")
             return True
-        if gone < FIND_TIMEOUT:
+        if idle < FIND_TIMEOUT:
             return False
         self.log("a pad is visible but cannot be opened -- another program holds it "
                  "(Steam: see docs/reference.md, 'One owner per USB pad')")

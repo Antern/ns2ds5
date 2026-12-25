@@ -17,11 +17,21 @@ import time
 
 from . import control, dualsense
 from .config import EDGE_ONLY, TARGET_LABELS
-from .tool import DEVICES, MAPPING, SETTINGS, TEST, Model, device_name
+from .tool import DEVICES, MAPPING, SETTING_ROWS, SETTINGS, TEST, Model, device_name
 
 TABS = ("Devices", "Mapping", "Test", "Settings")
 FRAME = 0.05            # redraw at least this often, seconds
 FLASH = 0.6             # identify highlight duration, seconds
+
+
+# Keys with more than one spelling. Letters work in both cases.
+KEYS = {
+    curses.KEY_UP: "up", "k": "up", curses.KEY_DOWN: "down", "j": "down",
+    curses.KEY_LEFT: "left", curses.KEY_RIGHT: "right",
+    curses.KEY_PPAGE: "page up", curses.KEY_NPAGE: "page down",
+    curses.KEY_BTAB: "back tab", "\n": "enter", curses.KEY_ENTER: "enter", "\x1b": "esc",
+    curses.KEY_DC: "d", curses.KEY_BACKSPACE: "d", "\x7f": "d",
+}
 
 
 class Screen:
@@ -152,7 +162,7 @@ class Screen:
         for i in range(self.scroll, min(len(buttons), self.scroll + rows)):
             b = buttons[i]
             y = top + 1 + i - self.scroll
-            t = m.profile.map.get(b, m.profile.default_for(b))
+            t = m.profile.chosen(b)
             dead = t in EDGE_ONLY and not m.profile.edge
             changed = b in m.profile.map
             live = "●" if b in pressed else " "
@@ -215,17 +225,19 @@ class Screen:
 
     def settings(self, m, top, height, w):
         p = m.profile
-        rows = [
-            ("Virtual pad", "DualSense Edge (real back paddles)" if p.edge else "DualSense",
-             "Enter: switch (re-creates the virtual pad)"),
-            ("Gyro", "on" if p.gyro else "off (games see a still pad)", "Enter: toggle"),
-            ("Stick deadzone", f"{p.deadzone:.2f}", "←→: 0..0.50, radial, rescaled to full range"),
-            ("Trigger threshold", f"{p.trigger_threshold:.2f}",
-             "←→: how far an analog trigger must go before L2/R2 count as pressed"),
-            ("Preferred pad", m.device, "Enter: this pad / auto (first non-Sony gamepad)"),
-        ]
+        rows = {
+            "target": ("Virtual pad", "DualSense Edge (real back paddles)" if p.edge else "DualSense",
+                       "Enter: switch (re-creates the virtual pad)"),
+            "gyro": ("Gyro", "on" if p.gyro else "off (games see a still pad)", "Enter: toggle"),
+            "deadzone": ("Stick deadzone", f"{p.deadzone:.2f}",
+                         "←→: 0..0.50, radial, rescaled to full range"),
+            "trigger_threshold": ("Trigger threshold", f"{p.trigger_threshold:.2f}",
+                                  "←→: how far an analog trigger must go before L2/R2 count as pressed"),
+            "device": ("Preferred pad", m.device, "Enter: this pad / auto (first non-Sony gamepad)"),
+        }
         self.put(top, 1, "Settings for the pad in use; saved per controller model.", curses.A_DIM)
-        for i, (name, value, hint) in enumerate(rows):
+        for i, key in enumerate(SETTING_ROWS):
+            name, value, hint = rows[key]
             y = top + 2 + i * 2
             attr = self.attr(4) if i == m.cursor[SETTINGS] else 0
             self.put(y, 1, f" {name:18} {value:36}".ljust(w - 2), attr)
@@ -337,14 +349,15 @@ def _loop(win, model):
 
 
 def _keys(win):
-    """The keys pressed since the last time."""
+    """The keys pressed since the last time, as tool.py names them."""
     while True:
         try:
             k = win.get_wch()
         except curses.error:
             return
-        if k != curses.KEY_RESIZE:
-            yield k
+        if isinstance(k, str):
+            k = k.lower()
+        yield KEYS.get(k, k)
 
 
 def run(path=control.DEFAULT_PATH, start_relay=True):
@@ -353,7 +366,7 @@ def run(path=control.DEFAULT_PATH, start_relay=True):
     try:
         model = Model(conn, note)
         curses.wrapper(_loop, model)
-    except ConnectionError:
+    except (ConnectionError, TimeoutError):
         print("The relay stopped: the pad was probably switched off or unplugged.\n"
               "Turn it on and run `ns2ds5 config` again. Unsaved changes are lost.")
         return 1
@@ -361,7 +374,7 @@ def run(path=control.DEFAULT_PATH, start_relay=True):
         if model:
             try:
                 model.stop_rumble()
-            except (OSError, ConnectionError):
+            except OSError:
                 pass
         conn.close()
         if child:

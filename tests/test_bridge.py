@@ -125,6 +125,14 @@ class Relay(unittest.TestCase):
         self.assertEqual([d.edge for d in self.devices], [False, True])
         self.assertTrue(self.devices[0].destroyed)
 
+    def test_a_failed_replacement_keeps_the_old_one(self):
+        def edge():
+            with mock.patch.object(bridge.dualsense, "create", side_effect=OSError):
+                with self.assertRaises(OSError):
+                    self.relay.use_profile(bridge.config.Profile(target="edge"))
+        self.play({100: edge, 200: self.press("south"), 300: self.relay_stop})
+        self.assertEqual(self.devices[0].sent, [["cross"]])
+
     def test_leaves_when_there_is_no_pad(self):
         self.assertEqual(self.play({}, pads=()), 0)
         self.assertAlmostEqual(self.now, bridge.NO_PAD_TIMEOUT, delta=0.05)
