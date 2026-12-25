@@ -9,10 +9,12 @@ without its events until we let go or exit. A pad that SDL reads through
 """
 import fcntl
 import os
+import time
 
 from . import hidraw
 
 EVIOCGRAB = 0x40044590
+ACCESS_TIMEOUT = 1.0     # seconds
 
 
 def event_nodes(path, sysfs="/sys/class/hidraw"):
@@ -22,6 +24,10 @@ def event_nodes(path, sysfs="/sys/class/hidraw"):
 
 
 def _grab(node):
+    # A pad that was connected just now: udev lets us read it a moment later.
+    deadline = time.monotonic() + ACCESS_TIMEOUT
+    while not os.access(node, os.R_OK) and time.monotonic() < deadline:
+        time.sleep(0.01)
     f = open(node, "rb", buffering=0)
     try:
         fcntl.ioctl(f, EVIOCGRAB, 1)
